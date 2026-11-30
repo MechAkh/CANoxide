@@ -63,7 +63,13 @@ A small, free Windows tool to test, configure and debug CANopen devices on a ben
       </picture>
       <br><b>PDO configuration</b>
     </td>
-    <td width="33%"></td>
+    <td width="33%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screens/drive_dark.png">
+        <img alt="CANoxide drive view (CiA 402)" src="docs/screens/drive_light.png">
+      </picture>
+      <br><b>Drive (CiA 402)</b>
+    </td>
   </tr>
 </table>
 

@@ -2102,19 +2102,22 @@ fn screenshots_v03() {
 
 /// The README screenshots of 0.6 (six scenes, dark and light, 1280 x 800,
 /// simulator data only) to `target\screens\readme\`:
-/// `cargo test screenshots_readme -- --ignored`.
+/// `cargo test screenshots_readme -- --ignored`. The environment variable
+/// `README_SCENE` (for example `drive`) renders that one scene only.
 #[test]
 #[ignore]
 fn screenshots_readme() {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("screens").join("readme");
     std::fs::create_dir_all(&out).unwrap();
+    type Scene = fn(&Path, &str, Theme);
+    let scenes: [(&str, Scene); 7] = [("main", readme_main), ("trace", readme_trace), ("graph", readme_graph), ("dashboard", readme_dashboard), ("j1939", readme_j1939), ("pdo", readme_pdo), ("drive", readme_drive)];
+    let only = std::env::var("README_SCENE").ok();
     for (sfx, theme) in [("dark", Theme::Dark), ("light", Theme::Light)] {
-        readme_main(&out, sfx, theme);
-        readme_trace(&out, sfx, theme);
-        readme_graph(&out, sfx, theme);
-        readme_dashboard(&out, sfx, theme);
-        readme_j1939(&out, sfx, theme);
-        readme_pdo(&out, sfx, theme);
+        for (name, scene) in scenes {
+            if only.as_deref().is_none_or(|o| o == name) {
+                scene(&out, sfx, theme);
+            }
+        }
     }
 }
 
@@ -2415,6 +2418,47 @@ fn readme_pdo(out: &Path, sfx: &str, theme: Theme) {
     click_id(&mut h, edit);
     run_for(&mut h, Duration::from_millis(2500));
     readme_shot(&mut h, out, &format!("pdo_{sfx}"));
+}
+
+/// An SDO download to node 1 of the simulator (as the Drive view's own
+/// writes do, without the motion unlock).
+fn readme_sdo_write(h: &mut H, index: u16, sub: u8, data: Vec<u8>) {
+    h.state_mut().send_sdo(1, crate::canopen::sdo::SdoRequest::Download { index, sub, data }, super::od::Pending::Manual { write: true });
+    run_for(h, Duration::from_millis(150));
+}
+
+/// The Drive (CiA 402) view of the simulated axis in Operation enabled,
+/// profile velocity, polled, with the motion commands still locked; beside
+/// it the Graph of the polled actual velocity over a set of target
+/// velocities.
+fn readme_drive(out: &Path, sfx: &str, theme: Theme) {
+    use crate::canopen::cia402;
+    let (_t, mut h) = readme_app(&format!("rm_drive_{sfx}"), theme, false, 800.0);
+    let mut d = DockState::new(vec![Tab::Drive]);
+    d.main_surface_mut().split_right(NodeIndex::root(), 0.42, vec![Tab::Graph]);
+    set_dock(&mut h, d);
+    h.state_mut().settings.graph_window_s = 20.0;
+    let mut vel = crate::signals::SignalDef::new("Velocity actual", crate::signals::SignalSource::SdoPoll { node: 1, index: cia402::VELOCITY_ACTUAL, sub: 0, period_ms: 100, data_type: Some(0x0004) });
+    vel.unit = "inc/s".to_string();
+    h.state_mut().add_signal(vel);
+    connect(&mut h);
+    click_role(&mut h, Role::CheckBox, "Poll");
+    wait_for(&mut h, "state", |h| has_exact(h, "State: Switch on disabled"));
+    // Profile velocity, then Shutdown, Switch on, Enable operation.
+    readme_sdo_write(&mut h, cia402::MODES_OF_OPERATION, 0, vec![3]);
+    readme_sdo_write(&mut h, cia402::TARGET_VELOCITY, 0, 1200i32.to_le_bytes().to_vec());
+    for cw in [0x0006u16, 0x0007, 0x000F] {
+        readme_sdo_write(&mut h, cia402::CONTROLWORD, 0, cw.to_le_bytes().to_vec());
+    }
+    wait_for(&mut h, "operation enabled", |h| has_exact(h, "State: Operation enabled"));
+    // SDO signals record only while the Graph's polling runs.
+    click_containing(&mut h, "Start polling");
+    for v in [2500i32, 4000, 1500, -2000, -3500, 0, 3000, 2000] {
+        run_for(&mut h, Duration::from_millis(2300));
+        readme_sdo_write(&mut h, cia402::TARGET_VELOCITY, 0, v.to_le_bytes().to_vec());
+    }
+    run_for(&mut h, Duration::from_millis(1500));
+    readme_shot(&mut h, out, &format!("drive_{sfx}"));
 }
 
 /// The EDS info grid (one long value that wraps) in a narrow tab, a wide
