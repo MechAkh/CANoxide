@@ -41,6 +41,42 @@ licence texts) is included when it exists at build time.
 with `py -3 tools\make_notices.py` after a dependency change (`--check` tells
 whether it is up to date).
 
+## Release build in GitHub Actions
+
+`.github/workflows/release.yml` builds the published release files on a
+GitHub-hosted Windows runner, so that each file comes from a public,
+repeatable build of the tagged source. The job runs `cargo test --locked`,
+the release build (`--locked`, static CRT, build paths remapped; it fails
+when a runner path is found in an exe), `build.ps1` and `test_install.ps1`
+(Inno Setup from the runner image, else installed with Chocolatey). It
+writes `SHA256SUMS.txt`, adds a build provenance attestation for the three
+files and uploads `CANoxide-<version>-setup.exe`, `CANoxide.exe`,
+`canoxide-cli.exe` and `SHA256SUMS.txt` as the workflow artifact
+`CANoxide-<version>`. Helper steps are in `tools\release.ps1`.
+
+Dry run: on GitHub, Actions, **Release**, **Run workflow**, choose a branch.
+It builds, tests and uploads the artifact; it never creates a release.
+
+Make a release:
+
+1. Set the new version in `Cargo.toml` (and `Cargo.lock`, with a build),
+   and rename `## Unreleased` in `CHANGELOG.md` to `## <version> (<date>)`.
+2. Commit and push to `main`.
+3. Tag and push the tag: `git tag v<version>` then
+   `git push origin v<version>`. The tag must be `v` + the version in
+   `Cargo.toml`, or the build fails.
+4. The workflow creates a **draft** release for the tag with the four files,
+   the title `CANoxide <version>` and as notes the `CHANGELOG.md` section
+   of the version followed by the SHA-256 block. It fails, and changes
+   nothing, when a release for the tag already exists.
+5. Review the draft on GitHub (files, notes) and publish it by hand.
+
+Check a downloaded file against its attestation:
+`gh attestation verify CANoxide.exe --repo MechAkh/CANoxide`.
+
+The local build (see "Build" above) stays possible, for tests or when
+GitHub Actions is not available. Its files are not attested.
+
 ## What it installs
 
 | Item | Where |

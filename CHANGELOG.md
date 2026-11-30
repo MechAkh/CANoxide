@@ -3,6 +3,12 @@
 The notable changes of each release. The release pages on GitHub have the
 download files and their SHA-256 checksums.
 
+## Unreleased
+
+### Changed
+
+- The release files are built by GitHub Actions from the release tag, with SHA-256 checksums (`SHA256SUMS.txt`) and a build provenance attestation.
+
 ## 0.6.0 (2026-11-26)
 
 ### New

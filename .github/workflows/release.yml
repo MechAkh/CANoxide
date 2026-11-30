@@ -1,0 +1,201 @@
+# Release build: the release files come from this public, repeatable build of
+# the tagged source, not from a developer PC.
+#
+# - Push of a tag vX.Y.Z: build, test, attest, then a DRAFT release with the
+#   files and their SHA-256. The owner reviews and publishes the draft.
+# - workflow_dispatch (Actions tab, "Run workflow", any branch): a dry run.
+#   It builds and uploads the workflow artifact; it never creates a release.
+#
+# Third-party actions are pinned to a full commit SHA (the tag in the comment).
+# No secret except the built-in GITHUB_TOKEN. GitHub context values reach the
+# shell only through env:, never as text inside a run: script.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write      # Sigstore certificate for the attestation
+      attestations: write  # store the attestation
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version --verbose
+          cargo --version
+
+      - name: Version from Cargo.toml
+        id: version
+        run: |
+          $v = ./tools/release.ps1 -Action Version
+          Write-Host "Version $v"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$v"
+
+      - name: Tag matches the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: ./tools/release.ps1 -Action CheckTag -Tag $env:GITHUB_REF_NAME
+
+      - name: CHANGELOG.md has a section for this version
+        run: ./tools/release.ps1 -Action Notes | Out-Null
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Release build
+        # Static CRT as the local release build. Build paths are remapped so
+        # that no runner path ends up in the exes: the user profile (which
+        # holds the cargo home on the hosted runner) as in the local build,
+        # the cargo home when it is elsewhere, and the workspace (build
+        # script output such as OUT_DIR includes).
+        run: |
+          $profileDir = $env:USERPROFILE
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $profileDir '.cargo' }
+          $workspace = $env:GITHUB_WORKSPACE
+          foreach ($p in $profileDir, $cargoHome, $workspace) {
+              if ($p -match '\s') { throw "RUSTFLAGS cannot hold a path with a space: $p" }
+          }
+          $flags = @('-C', 'target-feature=+crt-static', "--remap-path-prefix=$profileDir=C:\Users\user")
+          if (-not $cargoHome.StartsWith($profileDir + '\', [StringComparison]::OrdinalIgnoreCase)) {
+              $flags += "--remap-path-prefix=$cargoHome=C:\Users\user\.cargo"
+          }
+          $flags += "--remap-path-prefix=$workspace=C:\build\CANoxide"
+          $env:RUSTFLAGS = $flags -join ' '
+          Write-Host "RUSTFLAGS=$env:RUSTFLAGS"
+          cargo build --release --locked
+
+      - name: No runner path in the exes
+        run: |
+          $profileDir = $env:USERPROFILE
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $profileDir '.cargo' }
+          ./tools/release.ps1 -Action CheckPaths `
+              -Files target\release\CANoxide.exe, target\release\canoxide-cli.exe `
+              -Needle $profileDir, $cargoHome, $env:GITHUB_WORKSPACE, (Split-Path -Leaf $profileDir)
+
+      - name: Inno Setup
+        run: |
+          $candidates = @(
+              (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+              (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'))
+          $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $iscc) {
+              $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+              if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+              Write-Host 'Inno Setup 6 not found on the runner image: installing it'
+              choco install innosetup --no-progress -y
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+              if (-not $iscc) { throw 'ISCC.exe not found after choco install innosetup' }
+          }
+          Write-Host "ISCC: $iscc, version $((Get-Item -LiteralPath $iscc).VersionInfo.ProductVersion)"
+
+      - name: Setup program
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1
+
+      - name: Install test (silent, per user)
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File installer\test_install.ps1
+
+      - name: Collect the release files and SHA256SUMS.txt
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          $setup = "CANoxide-$env:VERSION-setup.exe"
+          Copy-Item -LiteralPath "target\installer\$setup" -Destination dist
+          Copy-Item -LiteralPath target\release\CANoxide.exe, target\release\canoxide-cli.exe -Destination dist
+          ./tools/release.ps1 -Action Sums -Dir dist -Files $setup, 'CANoxide.exe', 'canoxide-cli.exe' -OutFile dist\SHA256SUMS.txt
+          Get-ChildItem dist | Format-Table Name, Length -AutoSize | Out-String | Write-Host
+
+      - name: Build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/CANoxide-${{ steps.version.outputs.version }}-setup.exe
+            dist/CANoxide.exe
+            dist/canoxide-cli.exe
+
+      - name: Upload the workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CANoxide-${{ steps.version.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write  # create the draft release and upload its files
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      TAG: ${{ github.ref_name }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the workflow artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: CANoxide-${{ needs.build.outputs.version }}
+          path: dist
+
+      - name: Check the files against SHA256SUMS.txt
+        run: ./tools/release.ps1 -Action VerifySums -Dir dist -SumsFile dist\SHA256SUMS.txt
+
+      - name: Release notes
+        run: ./tools/release.ps1 -Action Notes -Version $env:VERSION -SumsFile dist\SHA256SUMS.txt -OutFile release-notes.md
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tags = gh api "repos/$env:REPO/releases" --paginate --jq '.[].tag_name'
+          if ($LASTEXITCODE -ne 0) { throw 'could not list the releases' }
+          if (@($tags) -contains $env:TAG) {
+              Write-Host "::error::A release (draft or published) for $env:TAG already exists. Nothing was changed: its files are never overwritten. Delete that release by hand first if this build should replace it."
+              exit 1
+          }
+          gh release create $env:TAG `
+              "dist\CANoxide-$env:VERSION-setup.exe" dist\CANoxide.exe dist\canoxide-cli.exe dist\SHA256SUMS.txt `
+              --repo $env:REPO --draft --verify-tag `
+              --title "CANoxide $env:VERSION" --notes-file release-notes.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Draft release for $env:TAG created: review and publish it on GitHub."
