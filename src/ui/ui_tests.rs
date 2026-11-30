@@ -2100,6 +2100,323 @@ fn screenshots_v03() {
     shots_v03(&out);
 }
 
+/// The README screenshots of 0.6 (six scenes, dark and light, 1280 x 800,
+/// simulator data only) to `target\screens\readme\`:
+/// `cargo test screenshots_readme -- --ignored`.
+#[test]
+#[ignore]
+fn screenshots_readme() {
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("screens").join("readme");
+    std::fs::create_dir_all(&out).unwrap();
+    for (sfx, theme) in [("dark", Theme::Dark), ("light", Theme::Light)] {
+        readme_main(&out, sfx, theme);
+        readme_trace(&out, sfx, theme);
+        readme_graph(&out, sfx, theme);
+        readme_dashboard(&out, sfx, theme);
+        readme_j1939(&out, sfx, theme);
+        readme_pdo(&out, sfx, theme);
+    }
+}
+
+/// An app 1280 points wide and `ht` high with wgpu rendering on a new data
+/// folder.
+fn readme_app(name: &str, theme: Theme, ext_demo: bool, ht: f32) -> (TempDir, H) {
+    let tmp = TempDir::new(name);
+    preset(&tmp.data(), Settings { theme, sim_extended_demo: ext_demo, update_check: false, ..Settings::default() });
+    let boot = Boot::load_dir(tmp.data());
+    let mut h: H = Harness::builder().with_size(egui::Vec2::new(1280.0, ht)).wgpu().build_eframe(move |cc| App::new(cc, boot));
+    h.state_mut().first_layout = false;
+    (tmp, h)
+}
+
+fn readme_shot(h: &mut H, out: &Path, name: &str) {
+    step2(h);
+    let img = h.render().unwrap_or_else(|e| panic!("wgpu render of {name} failed: {e}"));
+    img.save(out.join(format!("{name}.png"))).unwrap_or_else(|e| panic!("{name}.png not written: {e}"));
+}
+
+/// The last value of the signal `name` in the signal store.
+fn readme_sig_last(h: &H, name: &str) -> Option<f64> {
+    h.state().bus.signals.lock().ok()?.list().iter().find(|s| s.def.name == name).and_then(|s| s.last)
+}
+
+/// A signal from bits of a J1939 parameter group of source address 0
+/// (little endian, unsigned).
+fn readme_j1939_def(name: &str, unit: &str, cob_id: u32, start_bit: u32, bits: u32, scale: f64, offset: f64) -> crate::signals::SignalDef {
+    let mut d = crate::signals::SignalDef::new(name, crate::signals::SignalSource::J1939 { cob_id, source: Some(0), start_bit, bits, raw_kind: crate::signals::RawKind::Unsigned, big_endian: false });
+    d.unit = unit.to_string();
+    d.scale = scale;
+    d.offset = offset;
+    d
+}
+
+/// Click Read on every readable object row of the object dictionary that
+/// is on the screen (not the Read of the manual SDO box), then wait for the
+/// answers.
+fn readme_read_od(h: &mut H, max: usize, settle_ms: u64) {
+    // The buttons are looked up again before each click (a click can give
+    // the rows new node ids).
+    let rows = |h: &H| -> Vec<NodeId> {
+        let hdr = rect_id(h, top_by_label(h, "Default", None)).y1;
+        let mut v: Vec<(f64, NodeId)> = h.query_all_by_role_and_label(Role::Button, "Read").filter(|n| rect_of(n).y0 > hdr && !n.is_disabled()).map(|n| (rect_of(&n).y0, n.id())).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v.into_iter().map(|(_, id)| id).collect()
+    };
+    let n = rows(h).len().min(max);
+    assert!(n > 0, "no Read button in the object dictionary\nUI:\n{}", dump(h));
+    for i in 0..n {
+        if let Some(id) = rows(h).get(i).copied() {
+            click_id(h, id);
+        }
+    }
+    run_for(h, Duration::from_millis(settle_ms));
+}
+
+/// Main: layout A, node operational, values read in the object dictionary,
+/// the Trace with TPDO, heartbeat and SDO rows, the Graph with two signals.
+fn readme_main(out: &Path, sfx: &str, theme: Theme) {
+    let (_t, mut h) = readme_app(&format!("rm_main_{sfx}"), theme, false, 800.0);
+    add_eds_and_device(&mut h, "Bench");
+    connect(&mut h);
+    start_node(&mut h);
+    h.state_mut().add_signal(crate::signals::SignalDef::new("Inputs 1-8", crate::signals::SignalSource::Pdo { node: 1, index: 0x6000, sub: 1 }));
+    h.state_mut().add_signal(crate::signals::SignalDef::new(
+        "Inputs 1-4",
+        crate::signals::SignalSource::Raw { cob_id: 0x181, extended: false, start_bit: 0, bits: 4, raw_kind: crate::signals::RawKind::Unsigned, big_endian: false },
+    ));
+    h.state_mut().reset_layout(1280.0);
+    // Layout A with a narrower Devices column and a taller lower row, so
+    // that the object dictionary, the Trace and the Graph table show more.
+    if let Some(d) = h.state_mut().dock.as_mut() {
+        for (_, n) in d.iter_all_nodes_mut() {
+            match n {
+                egui_dock::Node::Horizontal { fraction, .. } | egui_dock::Node::Vertical { fraction, .. } => {
+                    if (*fraction - 0.21).abs() < 0.001 {
+                        *fraction = 0.20;
+                    } else if (*fraction - 0.56).abs() < 0.001 {
+                        *fraction = 0.50;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    step2(&mut h);
+    click(&mut h, "Manual SDO");
+    run_for(&mut h, Duration::from_secs(11));
+    readme_read_od(&mut h, 20, 600);
+    readme_read_od(&mut h, 20, 600);
+    // The last SDO rows right after a heartbeat: TPDO, heartbeat and SDO
+    // rows on the screen together.
+    let hb0 = cob_count(&h, 0x701);
+    wait_for(&mut h, "a heartbeat", |h| cob_count(h, 0x701) > hb0);
+    readme_read_od(&mut h, 2, 150);
+    readme_shot(&mut h, out, &format!("main_{sfx}"));
+}
+
+/// Trace and Messages: the Trace above with decoded rows, the Messages view
+/// below with TPDO1 selected, byte 0 selected in the bit grid, tints shown.
+fn readme_trace(out: &Path, sfx: &str, theme: Theme) {
+    let (_t, mut h) = readme_app(&format!("rm_trace_{sfx}"), theme, false, 800.0);
+    add_eds_and_device(&mut h, "Bench");
+    connect(&mut h);
+    start_node(&mut h);
+    only(&mut h, vec![Tab::Od]);
+    readme_read_od(&mut h, 4, 600);
+    // The bit view right of the table: both fit below the Trace.
+    h.state_mut().settings.msg_detail_pos = crate::settings::DetailPos::Right;
+    let mut d = DockState::new(vec![Tab::Trace(1)]);
+    d.main_surface_mut().split_below(NodeIndex::root(), 0.34, vec![Tab::Messages]);
+    set_dock(&mut h, d);
+    run_for(&mut h, Duration::from_millis(1500));
+    wait_for(&mut h, "TPDO1 row", |h| has_exact(h, "181"));
+    // The row of the Messages view (below the Trace).
+    let r = last_row(&h, "181").unwrap();
+    pointer_click(&mut h, r);
+    click(&mut h, "Byte 0");
+    // Decoded SDO rows at the end of the Trace.
+    h.state_mut().send_sdo(1, crate::canopen::sdo::SdoRequest::Upload { index: 0x1008, sub: 0 }, super::od::Pending::Manual { write: false });
+    h.state_mut().send_sdo(1, crate::canopen::sdo::SdoRequest::Upload { index: 0x1018, sub: 1 }, super::od::Pending::Manual { write: false });
+    run_for(&mut h, Duration::from_millis(150));
+    // Shoot while a change tint is still visible.
+    let t0 = Instant::now();
+    loop {
+        step2(&mut h);
+        let now = h.state().msgv_now_us();
+        let key = crate::msgstats::MsgKey { id: 0x181, extended: false };
+        let fresh = h.state().msgs.get(key).is_some_and(|e| e.bytes.iter().any(|b| b.last_change_us.is_some_and(|c| now.saturating_sub(c) < 600_000)));
+        if fresh || t0.elapsed() > WAIT {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    readme_shot(&mut h, out, &format!("trace_{sfx}"));
+}
+
+/// The J1939 demo signals of the simulator: vehicle speed (CCVS), fuel
+/// temperature (ET1 of SA 0) and actual engine torque (EEC1).
+fn readme_vehicle_speed() -> crate::signals::SignalDef {
+    readme_j1939_def("Vehicle speed", "km/h", 0x18FE_F100, 8, 16, 1.0 / 256.0, 0.0)
+}
+
+fn readme_fuel_temp() -> crate::signals::SignalDef {
+    readme_j1939_def("Fuel temperature", "°C", 0x18FE_EE00, 16, 8, 1.0, -40.0)
+}
+
+fn readme_torque() -> crate::signals::SignalDef {
+    readme_j1939_def("Actual engine torque", "%", 0x0CF0_0400, 16, 8, 1.0, -125.0)
+}
+
+fn readme_engine_speed() -> crate::signals::SignalDef {
+    readme_j1939_def("Engine speed", "rpm", 0x0CF0_0400, 24, 16, 0.125, 0.0)
+}
+
+/// The Graph alone with two signals over 20 s.
+fn readme_graph(out: &Path, sfx: &str, theme: Theme) {
+    let (_t, mut h) = readme_app(&format!("rm_graph_{sfx}"), theme, true, 800.0);
+    only(&mut h, vec![Tab::Graph]);
+    h.state_mut().settings.graph_window_s = 20.0;
+    h.state_mut().add_signal(readme_vehicle_speed());
+    h.state_mut().add_signal(readme_fuel_temp());
+    connect(&mut h);
+    run_for(&mut h, Duration::from_secs(21));
+    readme_shot(&mut h, out, &format!("graph_{sfx}"));
+}
+
+/// Add a dashboard widget through the widget dialog, then place it.
+fn readme_widget(h: &mut H, def: crate::signals::SignalDef, set: impl FnOnce(&mut crate::dashboard::Widget), rect: crate::dashboard::WidgetRect) {
+    let title = def.name.clone();
+    h.state_mut().dash_add_widget(def);
+    set(&mut h.state_mut().dash.edit.as_mut().unwrap().w);
+    step2(h);
+    click_role(h, Role::Button, "Save");
+    assert!(h.state().dash.edit.is_none(), "widget dialog still open\nUI:\n{}", dump(h));
+    let i = card_of(h, &title).0;
+    h.state_mut().dash.board.widgets[i].rect = Some(rect);
+    step2(h);
+}
+
+/// The Dashboard on the J1939 demo signals: a large value with warning and
+/// alarm levels, a dial, two bars and two lamps.
+fn readme_dashboard(out: &Path, sfx: &str, theme: Theme) {
+    use crate::dashboard::{WidgetKind, WidgetRect};
+    let (_t, mut h) = readme_app(&format!("rm_dash_{sfx}"), theme, true, 800.0);
+    only(&mut h, vec![Tab::Dashboard]);
+    let r = |x: f32, y: f32, w: f32, ht: f32| WidgetRect { x, y, w, h: ht };
+    readme_widget(
+        &mut h,
+        readme_engine_speed(),
+        |w| {
+            w.kind = WidgetKind::Value;
+            w.max = 4000.0;
+            w.decimals = 0;
+            w.warn = Some(2500.0);
+            w.alarm = Some(3500.0);
+        },
+        r(0.0, 0.0, 400.0, 350.0),
+    );
+    readme_widget(
+        &mut h,
+        readme_vehicle_speed(),
+        |w| {
+            w.kind = WidgetKind::Dial;
+            w.max = 260.0;
+            w.decimals = 0;
+            w.warn = Some(200.0);
+        },
+        r(410.0, 0.0, 400.0, 350.0),
+    );
+    let mut running = readme_engine_speed();
+    running.name = "Engine running".into();
+    readme_widget(
+        &mut h,
+        running,
+        |w| {
+            w.kind = WidgetKind::Lamp;
+            w.decimals = 0;
+            w.lamp_threshold = Some(500.0);
+        },
+        r(820.0, 0.0, 400.0, 170.0),
+    );
+    let mut moving = readme_vehicle_speed();
+    moving.name = "Vehicle moving".into();
+    readme_widget(
+        &mut h,
+        moving,
+        |w| {
+            w.kind = WidgetKind::Lamp;
+            w.decimals = 0;
+            w.lamp_threshold = Some(2.0);
+        },
+        r(820.0, 180.0, 400.0, 170.0),
+    );
+    readme_widget(
+        &mut h,
+        readme_fuel_temp(),
+        |w| {
+            w.kind = WidgetKind::Bar;
+            w.min = -40.0;
+            w.max = 150.0;
+            w.decimals = 0;
+            w.warn = Some(90.0);
+            w.alarm = Some(110.0);
+        },
+        r(0.0, 360.0, 610.0, 220.0),
+    );
+    readme_widget(
+        &mut h,
+        readme_torque(),
+        |w| {
+            w.kind = WidgetKind::Bar;
+            w.min = -125.0;
+            w.max = 125.0;
+            w.decimals = 0;
+        },
+        r(620.0, 360.0, 600.0, 220.0),
+    );
+    connect(&mut h);
+    // Engine speed in its warning band (it rises by about 240 rpm/s).
+    wait_for(&mut h, "engine speed 1000", |h| readme_sig_last(h, "Engine speed").is_some_and(|v| v > 1000.0));
+    let t0 = Instant::now();
+    while !readme_sig_last(&h, "Engine speed").is_some_and(|v| (2700.0..3300.0).contains(&v)) && t0.elapsed() < Duration::from_secs(40) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    readme_shot(&mut h, out, &format!("dashboard_{sfx}"));
+}
+
+/// The J1939 tab above, the Trace with the J1939 rows below.
+fn readme_j1939(out: &Path, sfx: &str, theme: Theme) {
+    let (_t, mut h) = readme_app(&format!("rm_j1939_{sfx}"), theme, true, 900.0);
+    let mut d = DockState::new(vec![Tab::J1939]);
+    d.main_surface_mut().split_below(NodeIndex::root(), 0.70, vec![Tab::Trace(1)]);
+    set_dock(&mut h, d);
+    connect(&mut h);
+    wait_for(&mut h, "J1939 tables", |h| has_exact(h, "61444") && has_exact(h, "65262") && has(h, "NAME mfr 123 fn 4 id 5678"));
+    wait_for(&mut h, "DM1 faults", |h| has_exact(h, "Active faults (2 active, 2 listed)"));
+    run_for(&mut h, Duration::from_millis(1500));
+    readme_shot(&mut h, out, &format!("j1939_{sfx}"));
+}
+
+/// The PDO configuration of node 1 after Read PDOs, with the editor of
+/// TPDO1 open (its mapping entries).
+fn readme_pdo(out: &Path, sfx: &str, theme: Theme) {
+    let (_t, mut h) = readme_app(&format!("rm_pdo_{sfx}"), theme, false, 800.0);
+    add_eds_and_device(&mut h, "Bench");
+    connect(&mut h);
+    start_node(&mut h);
+    h.state_mut().read_pdos(1);
+    wait_for(&mut h, "PDOs read", |h| has(h, "PDO(s) read"));
+    let mut d = DockState::new(vec![Tab::Pdo]);
+    d.main_surface_mut().split_right(NodeIndex::root(), 0.74, vec![Tab::Network]);
+    set_dock(&mut h, d);
+    let row = top_by_label(&h, "TPDO1", None);
+    let edit = button_on_row(&h, row, "Edit");
+    click_id(&mut h, edit);
+    run_for(&mut h, Duration::from_millis(2500));
+    readme_shot(&mut h, out, &format!("pdo_{sfx}"));
+}
+
 /// The EDS info grid (one long value that wraps) in a narrow tab, a wide
 /// tab, a narrow tab at 125 % scale and a short window that scrolls, each
 /// after a switch from another EDS: `cargo test screenshots_eds -- --ignored`.
