@@ -4,13 +4,13 @@
 
 <h1>CANoxide</h1>
 
-A small, free Windows tool to test, configure and debug CANopen devices on a bench.
+A small, free tool for Windows and Linux to test, configure and debug CANopen devices on a bench.
 
 [![Latest release](https://img.shields.io/github/v/release/MechAkh/CANoxide)](https://github.com/MechAkh/CANoxide/releases/latest)
 ![Downloads](https://img.shields.io/github/downloads/MechAkh/CANoxide/total)
 [![CI](https://github.com/MechAkh/CANoxide/actions/workflows/ci.yml/badge.svg)](https://github.com/MechAkh/CANoxide/actions/workflows/ci.yml)
 ![Licence](https://img.shields.io/github/license/MechAkh/CANoxide)
-![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-blue)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64%20%7C%20Linux%20x86--64-blue)
 
 **[Download](https://github.com/MechAkh/CANoxide/releases/latest)** ·
 **[Wiki](https://github.com/MechAkh/CANoxide/wiki)** ·
@@ -73,16 +73,22 @@ A small, free Windows tool to test, configure and debug CANopen devices on a ben
   </tr>
 </table>
 
-CANoxide is a small, free Windows tool to test, configure and debug
-CANopen devices on a bench. It works with a PEAK PCAN-USB adapter, an ifm
-CANfox, a Kvaser interface, an SLCAN device (CANable, CANUSB, USBtin, or a
-gateway over TCP), or with no hardware at all through a built-in simulated
-node. The Kvaser and SLCAN adapters are not tested on hardware yet.
+CANoxide is a small, free tool to test, configure and debug CANopen
+devices on a bench. It runs on Windows 10/11 (64 bit) and on Linux x86-64.
+On Windows it works with a PEAK PCAN-USB adapter, an ifm CANfox, a Kvaser
+interface or an SLCAN device (CANable, CANUSB, USBtin, or a gateway over
+TCP). On Linux it works with any CAN interface that has a kernel driver,
+through SocketCAN, and with an SLCAN gateway over TCP. On both systems it
+also works with no hardware at all, through a built-in simulated node. The
+Kvaser and SLCAN adapters are not tested on hardware yet. On Linux one
+adapter is tested with the command-line tool and the GUI, a PEAK PCAN-USB
+through SocketCAN (see [Supported adapters](#supported-adapters)).
 
-- **GUI** (`CANoxide.exe`): one portable exe of about 9 MB, or a standard
-  Windows installer.
-- **Command line** (`canoxide-cli.exe`): the same functions with JSON
-  output, made for scripts and AI agents.
+- **GUI** (`CANoxide.exe` on Windows, `CANoxide` on Linux): on Windows one
+  portable exe of about 9 MB, or a standard Windows installer.
+- **Command line** (`canoxide-cli.exe` on Windows, `canoxide-cli` on
+  Linux): the same functions with JSON output, made for scripts and AI
+  agents.
 
 It is an independent open-source project, written in Rust with `egui`. It
 is not affiliated with any commercial CANopen tool.
@@ -99,6 +105,9 @@ No hardware is needed.
 4. Click **Connect**.
 5. Look at the **Trace** tab. The simulated node sends heartbeat and PDOs,
    so the trace shows live frames.
+
+On Linux, build the programs from source until the first Linux release
+(see [Build](#build)), then start `CANoxide` and do steps 3 to 5.
 
 ## Features
 
@@ -164,29 +173,48 @@ No hardware is needed.
 ## Download
 
 From the
-[latest release](https://github.com/MechAkh/CANoxide/releases/latest),
-Windows 10/11, 64 bit:
+[latest release](https://github.com/MechAkh/CANoxide/releases/latest):
 
-| File | Use |
-|---|---|
-| `CANoxide-x.y.z-setup.exe` | Installer with the usual setup wizard (Start menu entry, uninstaller, optional desktop shortcut and PATH entry for the command-line tool). |
-| `CANoxide.exe` | Portable GUI: copy it anywhere and run it. |
-| `canoxide-cli.exe` | Portable command-line tool. |
+| File | System | Use |
+|---|---|---|
+| `CANoxide-x.y.z-setup.exe` | Windows 10/11, 64 bit | Installer with the usual setup wizard (Start menu entry, uninstaller, optional desktop shortcut and PATH entry for the command-line tool). |
+| `CANoxide.exe` | Windows 10/11, 64 bit | Portable GUI: copy it anywhere and run it. |
+| `canoxide-cli.exe` | Windows 10/11, 64 bit | Portable command-line tool. |
+| `CANoxide-x.y.z-linux-x86_64.tar.gz` | Linux x86-64 | Since 0.7.0. Both programs (`CANoxide`, `canoxide-cli`), the licence, the third-party notices and the font licences. Unpack and run; no installer, no `.deb`, no AppImage, no Flatpak. |
+| `SHA256SUMS-linux.txt` | Linux x86-64 | Since 0.7.0. The SHA-256 checksum of the Linux file. |
+
+No Linux release file exists yet. Until then, build from source (see
+[Build](#build)).
 
 > [!NOTE]
 > The files are not code signed, so Windows SmartScreen may warn on the
 > first start ("More info" then "Run anyway").
 
+Check a download: on Windows, `Get-FileHash .\CANoxide.exe -Algorithm SHA256`
+in PowerShell, and compare the result with the checksum on the release
+page. On Linux, run `sha256sum -c SHA256SUMS-linux.txt` in the folder with
+the downloaded `tar.gz`.
+
+Linux: developed and tested on Ubuntu 26.04 (Wayland session). Other
+distributions are not tested. There is no macOS version. A normal desktop
+has the run-time libraries; see [Build](#build) for the list.
+
 ## Supported adapters
 
-| Adapter | Driver needed | State |
-|---|---|---|
-| PEAK PCAN-USB | PEAK driver with `PCANBasic.dll` (64 bit) | Tested on hardware (light use only) |
-| ifm CANfox | Sontheim / ifm CANfox driver (`SIECA164.DLL`, 64 bit) | Tested on hardware (one unit only) |
-| Kvaser | Kvaser drivers with CANlib (`canlib32.dll`) | Not tested on hardware yet |
-| SLCAN (serial or TCP) | None | Not tested on hardware yet |
-| Simulated node | None (built in) | Built in |
-| Log file (replay) | None | Plays back a log file; nothing is sent |
+| Adapter | System | Driver needed | State |
+|---|---|---|---|
+| PEAK PCAN-USB | Windows | PEAK driver with `PCANBasic.dll` (64 bit) | Tested on hardware (light use only) |
+| ifm CANfox | Windows | Sontheim / ifm CANfox driver (`SIECA164.DLL`, 64 bit) | Tested on hardware (one unit only) |
+| Kvaser | Windows | Kvaser drivers with CANlib (`canlib32.dll`) | Not tested on hardware yet |
+| SLCAN (serial) | Windows | None | Not tested on hardware yet |
+| SLCAN (TCP) | Windows, Linux | None | Not tested on hardware yet |
+| SocketCAN | Linux | The kernel driver of the adapter (PEAK, Kvaser and others), or `vcan` | Tested on hardware with one PEAK PCAN-USB |
+| Simulated node | Windows, Linux | None (built in) | Built in |
+| Log file (replay) | Windows, Linux | None | Plays back a log file; nothing is sent |
+
+On Linux a PEAK, Kvaser or other adapter with a kernel driver is used
+through SocketCAN; the PEAK, CANfox and Kvaser adapters of the list and
+SLCAN on a serial port are Windows only. Windows has no SocketCAN.
 
 <details>
 <summary><b>PEAK driver</b></summary>
@@ -260,6 +288,111 @@ What is not known without hardware:
 - the time-outs of a real TCP gateway, and whether it closes the
   connection when the CAN side has a fault;
 - the error flags of `F` on a real bus.
+
+</details>
+
+<details>
+<summary><b>SocketCAN</b> (Linux; tested on one adapter only)</summary>
+
+**Tested on one adapter only: please report results** (an issue on
+GitHub).
+One backend serves every CAN interface with a kernel driver (`can0`) and
+the virtual interface (`vcan0`). Classic CAN only (11 and 29 bit, data and
+RTR); no CAN FD.
+
+In the GUI, the bit rate box in the Connect bar is enabled for a CAN
+interface (`can0`). When the interface is up, the box shows the bit rate
+that the interface runs at. **Connect** reads the state of the interface
+(no root needed). If the interface is down, or its bit rate or its
+listen-only mode differs from the Connect bar, CANoxide changes it: it
+takes the interface down, sets the bit rate and listen-only, and brings it
+up. This needs administrator rights, so the desktop shows its password
+dialog (`pkexec`, polkit). The status line shows "Waiting for the password
+dialog: ..." until you answer. If the interface already matches, Connect
+asks for nothing.
+
+> [!WARNING]
+> Changing the bit rate takes the interface down for a moment. This
+> affects every program that uses it (`candump` and others).
+
+If you cancel the dialog or the password is wrong, the status line shows
+"not authorised: the interface was not changed" with the manual command,
+and nothing is opened. The same manual command is shown when `pkexec` is
+not installed. CANoxide needs `ip` (iproute2), and for a change `pkexec`
+with a polkit agent (standard on Ubuntu, Fedora and other desktops).
+
+**Settings > Connection** has **Let CANoxide set up the SocketCAN
+interface** (Linux only, on by default). When it is off, CANoxide never
+asks for the password; an interface that does not match the Connect bar
+gives an error with the manual command.
+
+An interface at a bit rate that is not in the list of CANoxide (for
+example 83.333 kbit/s) shows that bit rate beside the box. Connect leaves
+it as it is unless you pick a bit rate. The status and the bus load figure
+use the real bit rate of the interface when it is known.
+
+You can still set the interface yourself (this needs root):
+
+```
+sudo ip link set can0 up type can bitrate 250000
+```
+
+The command-line tool never changes an interface and never asks for a
+password (see [docs/CLI.md](docs/CLI.md)).
+
+To try it without hardware, make a virtual interface (it is gone after a
+reboot):
+
+```
+sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set up vcan0
+```
+
+A virtual interface has no bit rate and no mode: the bit rate box is
+disabled and shows "set by the system". If `vcan0` is down, Connect only
+brings it up (with the password dialog). Making `vcan0` is still your
+command above.
+
+The **Interface** list shows the CAN interfaces of the system. An
+interface that is down shows as "(down, not available)"; opening it gives
+an error with the command that brings it up. Other programs on the same PC
+(`candump`) see the frames that CANoxide sends. The bus state (OK, Error
+warning, Error passive, Bus off) comes from the error frames of the kernel
+driver.
+
+Listen only (GUI) with a CAN interface sets the real listen-only mode of
+the controller: it does not acknowledge frames. CANoxide also refuses to
+send. The command-line tool does not change the mode: with
+`--listen-only` it sends nothing, but the controller still acknowledges
+frames unless the interface itself is in listen-only mode. To set the mode
+by hand:
+
+```
+sudo ip link set can0 down && sudo ip link set can0 type can bitrate 250000 listen-only on && sudo ip link set can0 up
+```
+
+Tested on hardware with one adapter: a PEAK PCAN-USB (kernel driver
+`peak_usb`, interface `can0`) at 500 kbit/s on Ubuntu 26.04, with
+`canoxide-cli` and the bit rate set by hand: the receive of a live bus
+with no errors, and the send of single frames, acknowledged by the bus,
+with error counters 0. The read of the interface state is tested on this
+`can0` and on `vcan0`. Tested on `vcan0`: send, receive, time-out, listen
+only, an SDO upload from the built-in simulator, `candump` / `cansend` as
+an independent check, and the GUI (connect, send, trace). The decision
+logic of Connect and its texts are tested with automatic tests.
+
+Tested with the GUI on the same `can0` on a live bus at 500 kbit/s:
+**Connect** with the password dialog of the desktop (`pkexec`), and a real
+change of the interface by CANoxide: listen-only on and off at 500 kbit/s
+(the interface goes down, is set, and comes up). Cancel of the dialog
+leaves the interface unchanged. Connect on an interface that already
+matches asks for nothing.
+
+Not tested: a change of the bit rate itself by CANoxide (only 500 kbit/s
+was used), and the `--bitrate` mismatch error of the command-line tool on
+a real interface. Not tested on hardware: the error states and bus off, an interface that goes down while it is open, an
+SDO exchange with a real node over SocketCAN, any other adapter (Kvaser
+and others), other bit rates, and SLCAN over TCP on Linux with a real
+gateway.
 
 </details>
 
@@ -348,7 +481,11 @@ every command that transmits.
 
 ```
 canoxide-cli --adapter pcan --listen-only monitor --duration 10
+canoxide-cli --adapter socketcan --channel can0 --listen-only monitor --duration 10
 ```
+
+The second line is for Linux. On Linux, `--adapter pcan`, `canfox` and
+`kvaser` and a COM port channel give a usage error.
 
 Exit codes: 0 ok, 1 device/protocol error, 2 usage error, 3 adapter error.
 See [docs/CLI.md](docs/CLI.md) for the safety model and worked examples.
@@ -356,11 +493,17 @@ See [docs/CLI.md](docs/CLI.md) for the safety model and worked examples.
 ## Safety
 
 Nothing is sent unless you press a button or give a command. Connect only
-opens the channel. "Listen only" opens the PCAN channel (or the CANfox
-net, with the silent flag of the Sontheim driver; the Kvaser channel in
-the silent driver mode; the SLCAN channel with `L`) in listen-only
-mode and disables every send control. The node scan sends one SDO request
-at a time.
+opens the channel. On Linux, Connect can also set the bit rate and the
+listen-only mode of a SocketCAN interface, after the password dialog
+(see the SocketCAN details above). "Listen only" opens the PCAN channel
+(or the CANfox net, with the silent flag of the Sontheim driver; the
+Kvaser channel in the silent driver mode; the SLCAN channel with `L`; a
+SocketCAN `can` interface in the listen-only mode of the controller) in
+listen-only mode and disables every send control. With
+`canoxide-cli --adapter socketcan --listen-only` the program refuses to
+send, but the controller still acknowledges frames unless the interface
+itself is in listen-only mode.
+The node scan sends one SDO request at a time.
 
 > [!WARNING]
 > LSS and DCF restore change a device: a new node-ID or bit rate can take a
@@ -373,8 +516,13 @@ at a time.
 > [!WARNING]
 > The PEAK adapter has had only light use on real hardware; the CANfox
 > adapter was tested on one unit only; the Kvaser and SLCAN adapters are
-> not tested on hardware at all. Try listen-only
-> mode on a bench bus before you rely on the tool on a live system.
+> not tested on hardware at all. On Linux, SocketCAN is tested on one
+> PEAK PCAN-USB at 500 kbit/s: receive and single frames sent with the
+> command-line tool, and **Connect** in the GUI with the password dialog
+> (listen-only on and off). A change of the bit rate by CANoxide is not
+> tested. Try
+> listen-only mode on a bench bus before you rely on the tool on a live
+> system.
 
 ## Update check
 
@@ -390,6 +538,9 @@ right end of the menu bar; its window opens the release page in your
 browser. Nothing is downloaded or run. Turn the check at start off in
 Settings, Updates: **Check for updates at start**. The command-line tool
 never checks.
+
+The update check is Windows only in this version. On Linux nothing is
+asked.
 
 ## Data folder
 
@@ -408,6 +559,11 @@ dashboard).
   name (version 0.1) there is renamed to it on the first start.
 - **Installed:** `%APPDATA%\CANoxide` (the installer puts a file
   `CANoxide.installed` next to the exe, which selects this folder).
+- **Linux:** `$XDG_DATA_HOME/canoxide`, else `~/.local/share/canoxide`.
+  There is no portable mode on Linux.
+
+A settings file from the other system loads. An adapter that this system
+does not have falls back to the Simulator; the other settings are kept.
 
 If the folder is not writable, the app shows the error and saves nothing.
 A broken `devices.json` is kept as `devices.json.bad`. The command-line
@@ -420,7 +576,7 @@ tool uses a data folder only when it gets `--data-dir`.
 <details>
 <summary><b>Build from source</b></summary>
 
-Rust stable (MSVC), from this folder:
+**Windows.** Rust stable (MSVC), from this folder:
 
 ```
 cargo test
@@ -443,6 +599,45 @@ $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$env:USERPRO
 cargo build --release
 ```
 
+**Linux.** Rust stable through rustup and a C toolchain with a linker
+(Ubuntu: `build-essential`), from this folder:
+
+```
+cargo build --release
+```
+
+The programs are `target/release/CANoxide` and
+`target/release/canoxide-cli`.
+
+No `-dev` package is needed: the window and graphics libraries are loaded
+at run time. This is checked from the crate features and on Ubuntu 26.04;
+a build on a clean machine is not proved until the first CI run.
+
+The programs need these libraries at run time (a normal desktop has
+them): libxkbcommon, libwayland-client or libX11/libxcb, and Vulkan or
+OpenGL/EGL drivers (Mesa); `xdg-desktop-portal` for the file dialogs. On
+Debian and Ubuntu the packages are `libxkbcommon0`, `libxkbcommon-x11-0`,
+`libwayland-client0`, `libwayland-egl1`, `libx11-6`, `libx11-xcb1`,
+`libxcb1`, `libxcursor1`, `libxi6`, `libxrender1`, `libvulkan1`, `libegl1`
+and `libgl1`. These package names are not verified on a clean machine.
+
+For a build that you publish, use the packaging tool. It remaps the build
+paths, so that no home folder path ends up in the binaries:
+
+```
+python3 tools/package_linux.py build
+python3 tools/package_linux.py check-paths
+python3 tools/package_linux.py package --out dist
+```
+
+The UI tests render offscreen and need a Vulkan software adapter
+(`mesa-vulkan-drivers`). The SocketCAN tests need a `vcan0` interface (see
+the SocketCAN details above):
+
+```
+CANOXIDE_VCAN=vcan0 cargo test socketcan_vcan_ -- --ignored
+```
+
 </details>
 
 ## Limits (not built)
@@ -456,15 +651,18 @@ cargo build --release
   signal reads a single frame, not a reassembled message.
 - Error frame display, application profiles such as CiA 447.
 - Multiplexed signals of a DBC file; scripting inside the tool.
-- Adapters other than PEAK, the CANfox, Kvaser, SLCAN and the simulator
-  (the `CanAdapter` trait allows more backends later).
+- Adapters other than PEAK, the CANfox, Kvaser, SLCAN, SocketCAN and the
+  simulator (the `CanAdapter` trait allows more backends later).
+- macOS.
 
 ## Licence
 
 MIT. See [LICENSE](LICENSE). The embedded fonts (Inter, JetBrains Mono)
 are under the SIL Open Font License, see `licenses\`. The icons are
 Phosphor icons (MIT). The licences of the Rust crates and fonts in the
-exes are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+exes are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), those in
+the Linux programs in
+[THIRD-PARTY-NOTICES-linux.txt](THIRD-PARTY-NOTICES-linux.txt).
 
 No driver file of PEAK, Sontheim or Kvaser is part of CANoxide. Product
 and company names in this file are trademarks of their owners and are

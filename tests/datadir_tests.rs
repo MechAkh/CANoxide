@@ -186,3 +186,22 @@ fn v03_messages_settings_default_load_and_sanitize() {
     fs::write(t.0.join(SETTINGS_FILE), br#"{"msg_fade_s": 50.0}"#).unwrap();
     assert_eq!(Settings::load(&t.0).0.msg_fade_s, 2.0, "out of range");
 }
+
+/// Linux: the XDG data folder; the function only builds the path (no
+/// environment read, nothing created).
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_xdg_data_dir() {
+    let home = OsStr::new("/x/home");
+    // XDG_DATA_HOME set and absolute: it wins.
+    assert_eq!(xdg_data_dir(Some(OsStr::new("/data/xdg")), Some(home)), Some(PathBuf::from("/data/xdg/canoxide")));
+    // Not set, empty or relative: ~/.local/share.
+    let fallback = Some(PathBuf::from("/x/home/.local/share/canoxide"));
+    assert_eq!(xdg_data_dir(None, Some(home)), fallback);
+    assert_eq!(xdg_data_dir(Some(OsStr::new("")), Some(home)), fallback);
+    assert_eq!(xdg_data_dir(Some(OsStr::new("rel/xdg")), Some(home)), fallback);
+    // No usable HOME and no XDG_DATA_HOME: none (the exe folder rule applies).
+    assert_eq!(xdg_data_dir(None, None), None);
+    assert_eq!(xdg_data_dir(None, Some(OsStr::new(""))), None);
+    assert_eq!(xdg_data_dir(Some(OsStr::new("rel")), Some(OsStr::new("rel"))), None);
+}

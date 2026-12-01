@@ -150,6 +150,10 @@ fn cli_listen_only_refuses_sending_commands() {
         let v = fails(&a, 2, "listen_only");
         assert!(v["error"]["message"].as_str().unwrap().contains("nothing was opened"), "{v}");
     }
+    // Windows only: the vendor adapters do not exist on Linux (see
+    // cli_vendor_adapters_not_on_linux).
+    #[cfg(windows)]
+    {
     // --adapter pcan with --listen-only: refused before the driver is loaded.
     fails(&["--adapter", "pcan", "--listen-only", "nmt", "start"], 2, "listen_only");
     // The same for --adapter canfox (the Sontheim driver is not loaded).
@@ -161,6 +165,7 @@ fn cli_listen_only_refuses_sending_commands() {
     fails(&["--adapter", "kvaser", "--listen-only", "nmt", "start"], 2, "listen_only");
     let v = fails(&["--adapter", "kvaser", "--channel", "usb1", "version"], 2, "usage");
     assert!(v["error"]["message"].as_str().unwrap().contains("Kvaser channel"), "{v}");
+    }
     // A receive-only command runs.
     let v = ok(&["--listen-only", "monitor", "--count", "1"]);
     assert_eq!(v["frames"], 1);
@@ -187,7 +192,116 @@ fn cli_slcan_over_tcp() {
     // The adapter list names the COM ports (from the registry; none is opened).
     let v = ok(&["--adapter", "slcan", "adapters"]);
     let s = v["adapters"].as_array().unwrap().iter().find(|a| a["name"] == "slcan").cloned().unwrap();
+    #[cfg(windows)]
     assert!(s["ports"].is_array(), "{v}");
+    // Linux: no COM ports, so no list.
+    #[cfg(target_os = "linux")]
+    assert!(s["ports"].is_null(), "{v}");
+}
+
+/// Linux: --adapter pcan, canfox and kvaser and an SLCAN COM port give a
+/// clear usage error before anything is loaded or opened; the adapter list
+/// names only sim and slcan.
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_vendor_adapters_not_on_linux() {
+    for a in ["pcan", "canfox", "kvaser"] {
+        for args in [vec!["--adapter", a, "version"], vec!["--adapter", a, "sdo", "read", "0x1000"], vec!["--adapter", a, "adapters"]] {
+            let v = fails(&args, 2, "usage");
+            let m = v["error"]["message"].as_str().unwrap();
+            assert!(m.contains(a) && m.contains("not available on Linux"), "{args:?}: {v}");
+        }
+    }
+    let v = fails(&["--adapter", "slcan", "--channel", "COM5", "version"], 2, "usage");
+    assert!(v["error"]["message"].as_str().unwrap().contains("not available on Linux"), "{v}");
+    let v = ok(&["adapters"]);
+    let names: Vec<&str> = v["adapters"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["sim", "socketcan", "slcan"], "{v}");
+}
+
+/// Linux: `--adapter socketcan` needs `--channel <interface>`; a missing
+/// interface is an adapter error; `--adapter socketcan adapters` lists the
+/// CAN interfaces (nothing is opened); --listen-only refuses a sending
+/// command before anything is opened. No interface is opened here.
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_socketcan_without_interface() {
+    let v = fails(&["--adapter", "socketcan", "monitor", "--count", "1", "--duration", "1"], 2, "usage");
+    assert!(v["error"]["message"].as_str().unwrap().contains("needs --channel"), "{v}");
+    let v = fails(&["--adapter", "socketcan", "--channel", "", "monitor", "--count", "1"], 2, "usage");
+    assert!(v["error"]["message"].as_str().unwrap().contains("interface name"), "{v}");
+    let v = fails(&["--adapter", "socketcan", "--channel", "nosuchcan9", "monitor", "--count", "1", "--duration", "1"], 3, "adapter");
+    assert!(v["error"]["message"].as_str().unwrap().contains("no CAN interface nosuchcan9"), "{v}");
+    fails(&["--adapter", "socketcan", "--channel", "nosuchcan9", "--listen-only", "nmt", "start"], 2, "listen_only");
+    // --bitrate is checked only against a real `can` interface; a missing
+    // interface has no bit rate to compare, so the open fails as before.
+    fails(&["--adapter", "socketcan", "--channel", "nosuchcan9", "--bitrate", "500k", "monitor", "--count", "1", "--duration", "1"], 3, "adapter");
+    let v = ok(&["--adapter", "socketcan", "adapters"]);
+    let s = v["adapters"].as_array().unwrap().iter().find(|a| a["name"] == "socketcan").cloned().unwrap();
+    assert!(s["interfaces"].is_array(), "{v}");
+    for i in s["interfaces"].as_array().unwrap() {
+        assert!(i["name"].is_string() && i["index"].is_u64() && i["up"].is_boolean(), "{v}");
+        assert!(i["kind"].is_string() || i["kind"].is_null(), "{v}");
+        assert!(i["bitrate"].is_u64() || i["bitrate"].is_null(), "{v}");
+        assert!(i["listen_only"].is_boolean() || i["listen_only"].is_null(), "{v}");
+    }
+    let v = ok(&["adapters"]);
+    let s = v["adapters"].as_array().unwrap().iter().find(|a| a["name"] == "socketcan").cloned().unwrap();
+    assert!(s["interfaces"].is_null(), "listed without --adapter socketcan: {v}");
+}
+
+/// The vcan interface of the SocketCAN tests (`CANOXIDE_VCAN=vcan0`); only
+/// a vcan interface is used.
+#[cfg(target_os = "linux")]
+fn vcan() -> Option<String> {
+    match std::env::var("CANOXIDE_VCAN") {
+        Ok(n) if !n.trim().is_empty() => {
+            let n = n.trim().to_string();
+            assert!(n.starts_with("vcan"), "CANOXIDE_VCAN={n}: only a vcan interface may be used by the tests");
+            Some(n)
+        }
+        _ => {
+            eprintln!("skipped: set CANOXIDE_VCAN to a vcan interface (CANOXIDE_VCAN=vcan0) to run this test");
+            None
+        }
+    }
+}
+
+/// `--adapter socketcan --channel vcan0 send` puts a frame on the bus that
+/// a second socket receives; `monitor` receives a frame of a second socket
+/// and does not see its own.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn socketcan_vcan_cli_send_and_monitor() {
+    use canoxide::can::socketcan::{interface_index, SocketCanAdapter};
+    use canoxide::can::{Bitrate, CanAdapter, CanFrame};
+    use std::time::{Duration, Instant};
+    let Some(n) = vcan() else { return };
+    let mut b = SocketCanAdapter::new();
+    b.open(interface_index(&n).unwrap(), Bitrate::K250, false).unwrap();
+    let v = ok(&["--adapter", "socketcan", "--channel", &n, "send", "5D1", "DE AD BE EF"]);
+    assert_eq!(v["sent"], 1, "{v}");
+    let end = Instant::now() + Duration::from_secs(2);
+    let mut got = None;
+    while got.is_none() && Instant::now() < end {
+        got = b.receive(Duration::from_millis(100)).unwrap().filter(|f| f.id == 0x5D1);
+    }
+    let f = got.expect("the frame of the CLI was not received");
+    assert_eq!((f.extended, f.payload()), (false, &[0xDE, 0xAD, 0xBE, 0xEF][..]));
+    // The monitor of the CLI: a frame from the other socket arrives.
+    let mut c = command();
+    c.args(["--adapter", "socketcan", "--channel", &n, "monitor", "--id", "5D2", "--count", "1", "--duration", "5"]).stdin(Stdio::null());
+    let child = c.spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    b.send(&CanFrame::new(0x5D2, &[0x12, 0x34])).unwrap();
+    let o = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    let line = out.lines().find(|l| l.contains("\"0x5D2\"")).unwrap_or_else(|| panic!("no frame line: {out}"));
+    let fv: Value = serde_json::from_str(line).unwrap();
+    assert_eq!(fv["dir"], "Rx", "{fv}");
+    assert_eq!(fv["dlc"], 2, "{fv}");
 }
 
 #[test]
@@ -207,7 +321,11 @@ fn cli_slcan_bad_channel_is_a_usage_error() {
 fn cli_adapters_and_eds() {
     let v = ok(&["adapters"]);
     let names: Vec<_> = v["adapters"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect();
+    #[cfg(windows)]
     assert_eq!(names, ["sim", "pcan", "canfox", "kvaser", "slcan"]);
+    // Linux: see cli_vendor_adapters_not_on_linux.
+    #[cfg(target_os = "linux")]
+    assert_eq!(names, ["sim", "socketcan", "slcan"]);
 
     let dir = temp("eds");
     let eds = dir.join("sim.eds");
@@ -592,6 +710,9 @@ fn cli_shell_keeps_state() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+// Windows only: on Linux --adapter pcan is a usage error (see
+// cli_vendor_adapters_not_on_linux).
+#[cfg(windows)]
 #[test]
 fn cli_pcan_without_driver_is_adapter_error() {
     // Only meaningful on a PC without PCANBasic.dll; with the driver the

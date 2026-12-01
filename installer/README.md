@@ -54,6 +54,44 @@ files and uploads `CANoxide-<version>-setup.exe`, `CANoxide.exe`,
 `canoxide-cli.exe` and `SHA256SUMS.txt` as the workflow artifact
 `CANoxide-<version>`. Helper steps are in `tools\release.ps1`.
 
+A second build job, `build-linux`, runs on the runner `ubuntu-22.04` (the
+oldest Ubuntu runner, for an older glibc; the label is not verified
+against the current runner list of GitHub). It runs the tests, builds,
+checks the binaries for build paths and makes
+`CANoxide-<version>-linux-x86_64.tar.gz` and `SHA256SUMS-linux.txt` (a
+separate file; `SHA256SUMS.txt` of Windows is unchanged). It adds a build
+provenance attestation for the `tar.gz` and uploads its own workflow
+artifact `CANoxide-<version>-linux-x86_64`. The local equivalent is
+`python3 tools/package_linux.py build`, then `check-paths`, then
+`package --out dist`.
+
+The `tar.gz` holds one folder `CANoxide-<version>-linux-x86_64/` with
+`CANoxide`, `canoxide-cli`, `LICENSE`, `README.txt`,
+`THIRD-PARTY-NOTICES.txt` and `licenses/` (the two font licences). Its
+`THIRD-PARTY-NOTICES.txt` is the Linux list, kept in the repository as
+`THIRD-PARTY-NOTICES-linux.txt` and made with
+`python3 tools/make_notices.py --platform linux`. There is no Linux
+installer, no `.deb`, no AppImage and no Flatpak: the user unpacks the
+file and runs the programs.
+
+The `release` job needs both build jobs. It verifies both sums files,
+lists all sums in the release notes and attaches the `tar.gz` and
+`SHA256SUMS-linux.txt` to the same draft release.
+
+`ci.yml` has a job `test-linux` on `ubuntu-latest`: build, tests, clippy,
+the notices checks, then `vcan0` and the SocketCAN tests.
+
+Before the first Linux release: none of the Linux jobs has run on GitHub
+yet. The first run must prove:
+
+- the build on a clean runner;
+- the UI tests with lavapipe (the Mesa software Vulkan adapter);
+- `vcan` on the runner;
+- the glibc version of the result;
+- the path check;
+- the attestation;
+- the attachments of the draft release.
+
 Dry run: on GitHub, Actions, **Release**, **Run workflow**, choose a branch.
 It builds, tests and uploads the artifact; it never creates a release.
 
@@ -65,11 +103,20 @@ Make a release:
 3. Tag and push the tag: `git tag v<version>` then
    `git push origin v<version>`. The tag must be `v` + the version in
    `Cargo.toml`, or the build fails.
-4. The workflow creates a **draft** release for the tag with the four files,
+4. The workflow creates a **draft** release for the tag with the Windows
+   files, `SHA256SUMS.txt`, the Linux `tar.gz` and `SHA256SUMS-linux.txt`,
    the title `CANoxide <version>` and as notes the `CHANGELOG.md` section
-   of the version followed by the SHA-256 block. It fails, and changes
+   of the version followed by all the SHA-256 sums. It fails, and changes
    nothing, when a release for the tag already exists.
 5. Review the draft on GitHub (files, notes) and publish it by hand.
+   Check list before you publish:
+   - the Windows files, `CANoxide-<version>-linux-x86_64.tar.gz` and
+     `SHA256SUMS-linux.txt` are there;
+   - the `tar.gz` holds one folder with `CANoxide`, `canoxide-cli`,
+     `LICENSE`, `README.txt`, `THIRD-PARTY-NOTICES.txt` and `licenses/`;
+   - `strings` of the two Linux binaries shows no home folder path (for
+     example `strings CANoxide | grep /home/`);
+   - the notes are the `CHANGELOG.md` section of the version.
 
 Check a downloaded file against its attestation:
 `gh attestation verify CANoxide.exe --repo MechAkh/CANoxide`.

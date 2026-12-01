@@ -17,6 +17,8 @@ use crate::can::kvaser::KvaserAdapter;
 use crate::can::pcan::PcanAdapter;
 use crate::can::sim::{SimAdapter, SimNode};
 use crate::can::slcan::{self, SlcanAdapter, SlcanTarget};
+#[cfg(target_os = "linux")]
+use crate::can::socketcan::{self, SocketCanAdapter};
 use crate::can::sontheim::SontheimAdapter;
 use crate::can::{Bitrate, CanAdapter, CanFrame, ChannelInfo, Dir};
 use crate::canopen::decode::{DecodeContext, Decoded, J1939Tracker, SdoBlockTracker};
@@ -50,6 +52,14 @@ pub enum AdapterChoice {
     Kvaser,
     /// SLCAN on a COM port or over TCP (the channel is not used).
     Slcan(SlcanTarget),
+    /// A SocketCAN interface by name (`can0`); the channel is not used (the
+    /// worker finds the interface index). Before the open the worker makes
+    /// the interface match the bit rate and listen-only of `Connect`
+    /// (`socketcan::prepare`; `setup` off: only checks it).
+    /// `keep_unlisted`: the user did not touch the bit rate box, so a bit
+    /// rate of the interface that is not in the list (83333) is kept.
+    #[cfg(target_os = "linux")]
+    SocketCan { name: String, keep_unlisted: bool, setup: bool },
     /// The simulator; `extended_demo` adds the cyclic extended-ID demo
     /// frames (setting `sim_extended_demo`).
     Sim { node_id: u8, od: Option<Arc<ObjectDictionary>>, extended_demo: bool },
@@ -148,6 +158,10 @@ pub enum BusCommand {
 #[derive(Debug)]
 pub enum BusEvent {
     Channels { kind: AdapterKind, result: Result<Vec<ChannelInfo>, String> },
+    /// The state of SocketCAN interfaces (`ip`), sent before the interface
+    /// list and after a connect.
+    #[cfg(target_os = "linux")]
+    SocketCanStates(Vec<socketcan::IfState>),
     Connected { text: String, listen_only: bool, replay: bool },
     Disconnected,
     Error(String),
@@ -246,6 +260,18 @@ pub struct BusHandle {
 
 impl BusHandle {
     pub fn spawn(waker: Waker) -> BusHandle {
+        BusHandle::spawn_init(waker, |_| {})
+    }
+
+    /// A worker whose SocketCAN system calls (`ip`, `pkexec`) go to `ctl`
+    /// (a fake in the tests).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn spawn_with(waker: Waker, ctl: Box<dyn socketcan::IfControl>) -> BusHandle {
+        BusHandle::spawn_init(waker, move |w| w.ifctl = ctl)
+    }
+
+    /// Start the worker thread; `init` adjusts the worker first.
+    fn spawn_init(waker: Waker, init: impl FnOnce(&mut Worker) + Send + 'static) -> BusHandle {
         let (ctx, crx) = mpsc::channel();
         let (etx, erx) = mpsc::channel();
         let shared = Arc::new(Mutex::new(Shared { status: "not connected".to_string(), ..Default::default() }));
@@ -254,7 +280,11 @@ impl BusHandle {
         let sg = signals.clone();
         let thread = std::thread::Builder::new()
             .name("bus".to_string())
-            .spawn(move || Worker::new(etx, sh, sg, waker).run(crx))
+            .spawn(move || {
+                let mut w = Worker::new(etx, sh, sg, waker);
+                init(&mut w);
+                w.run(crx)
+            })
             .ok();
         BusHandle { tx: ctx, rx: erx, shared, signals, thread }
     }
@@ -374,6 +404,9 @@ struct Worker {
     replay: Option<ReplayRun>,
     loading: Option<Loading>,
     pending_log: Option<PendingLog>,
+    /// The SocketCAN system calls (`ip`, `pkexec`).
+    #[cfg(target_os = "linux")]
+    ifctl: Box<dyn socketcan::IfControl>,
 }
 
 impl Worker {
@@ -412,6 +445,8 @@ impl Worker {
             replay: None,
             loading: None,
             pending_log: None,
+            #[cfg(target_os = "linux")]
+            ifctl: Box::new(socketcan::SystemControl),
         }
     }
 
@@ -494,11 +529,31 @@ impl Worker {
                         .map(|p| ChannelInfo { handle: slcan::com_number(&p).unwrap_or(0), name: p, available: true })
                         .collect()),
                     AdapterKind::SlcanTcp => Ok(Vec::new()),
+                    // The CAN interfaces of sysfs; none is opened. Their
+                    // state (`ip`, no root) goes first.
+                    #[cfg(target_os = "linux")]
+                    AdapterKind::SocketCan => {
+                        let r = SocketCanAdapter::new().list_channels().map_err(|e| e.to_string());
+                        if let Ok(list) = &r {
+                            let states = list.iter().filter_map(|c| self.ifctl.read(&c.name)).collect();
+                            self.emit(BusEvent::SocketCanStates(states));
+                        }
+                        r
+                    }
                 };
                 self.emit(BusEvent::Channels { kind, result });
             }
             BusCommand::Connect { adapter, channel, bitrate, listen_only } => {
                 self.disconnect();
+                // SocketCAN: the worker finds the interface index below.
+                #[cfg(target_os = "linux")]
+                let mut channel = channel;
+                // SocketCAN: the real bit rate of the interface, when it is
+                // known, for the connect text and the bus load.
+                #[cfg(target_os = "linux")]
+                let socketcan_kind = matches!(adapter, AdapterChoice::SocketCan { .. });
+                #[cfg(target_os = "linux")]
+                let mut real_rate: Option<u32> = None;
                 let mut a: Box<dyn CanAdapter> = match adapter {
                     AdapterChoice::Replay { path, tail, ctx } => {
                         self.start_loading(path, bitrate, tail, ctx);
@@ -526,6 +581,38 @@ impl Worker {
                         }
                     },
                     AdapterChoice::Slcan(target) => Box::new(SlcanAdapter::new(target)),
+                    #[cfg(target_os = "linux")]
+                    AdapterChoice::SocketCan { name, keep_unlisted, setup } => {
+                        // The password dialog waits for the user: the UI
+                        // shows the progress text (an Info event).
+                        let (events, waker) = (self.events.clone(), self.waker.clone());
+                        let mut progress = move |t: String| {
+                            let _ = events.send(BusEvent::Info(t));
+                            waker();
+                        };
+                        match socketcan::prepare(self.ifctl.as_mut(), &name, bitrate, keep_unlisted, listen_only, setup, &mut progress) {
+                            Ok(state) => {
+                                if let Some(s) = state {
+                                    real_rate = s.bitrate.filter(|_| s.is_can());
+                                    self.emit(BusEvent::SocketCanStates(vec![s]));
+                                }
+                            }
+                            Err(e) => {
+                                self.emit(BusEvent::Error(format!("connect failed: {e}")));
+                                return;
+                            }
+                        }
+                        match socketcan::interface_index(&name) {
+                            Ok(index) => {
+                                channel = index;
+                                Box::new(SocketCanAdapter::new())
+                            }
+                            Err(e) => {
+                                self.emit(BusEvent::Error(format!("connect failed: {e}")));
+                                return;
+                            }
+                        }
+                    }
                     AdapterChoice::Sim { node_id, od, extended_demo } => {
                         let node = match od {
                             Some(od) => SimNode::new(node_id, od),
@@ -543,12 +630,24 @@ impl Worker {
                 self.rx_count = 0;
                 self.rx_error = None;
                 self.listen_only = listen_only;
-                self.load = BusLoad::new(bitrate.kbit());
+                #[cfg(target_os = "linux")]
+                let load_kbit = real_rate.map(|b| (b + 500) / 1000).unwrap_or(bitrate.kbit());
+                #[cfg(not(target_os = "linux"))]
+                let load_kbit = bitrate.kbit();
+                self.load = BusLoad::new(load_kbit);
                 self.block.reset();
                 self.j1939_log.reset();
                 self.polling = false;
                 self.polls.clear();
-                let text = format!("{} at {}{}", a.name(), bitrate.label(), if listen_only { ", listen only" } else { "" });
+                #[cfg(target_os = "linux")]
+                let rate = match (socketcan_kind, real_rate) {
+                    (true, Some(b)) => format!(" at {}", socketcan::rate_text(b)),
+                    (true, None) => format!(", bit rate {}", socketcan::BITRATE_TEXT),
+                    _ => format!(" at {}", bitrate.label()),
+                };
+                #[cfg(not(target_os = "linux"))]
+                let rate = format!(" at {}", bitrate.label());
+                let text = format!("{}{rate}{}", a.name(), if listen_only { ", listen only" } else { "" });
                 self.adapter = Some(a);
                 {
                     let mut s = lock(&self.shared);
@@ -1447,5 +1546,79 @@ impl Worker {
             let b = std::mem::take(&mut self.batch);
             self.emit(BusEvent::Frames(b));
         }
+    }
+}
+
+/// The SocketCAN connect path of the worker with a fake system (no
+/// process, no interface change). The interface `vcanfake9` does not
+/// exist, so an open that is reached fails with "no CAN interface".
+#[cfg(all(test, target_os = "linux"))]
+mod socketcan_tests {
+    use super::*;
+    use crate::can::socketcan::fake::fake;
+    use crate::can::socketcan::{pkexec_argv, IfState, Plan};
+
+    const NAME: &str = "vcanfake9";
+
+    fn at(bitrate: u32, listen_only: bool) -> Option<IfState> {
+        Some(IfState { name: NAME.into(), up: true, kind: "can".into(), bitrate: Some(bitrate), listen_only, controller: None })
+    }
+
+    /// Connect with the fake; the events until the connect ends.
+    fn connect(states: Vec<Option<IfState>>, code: std::io::Result<i32>, bitrate: Bitrate) -> (Vec<BusEvent>, std::sync::Arc<std::sync::Mutex<crate::can::socketcan::fake::FakeLog>>) {
+        let (f, log) = fake(states, code);
+        let bus = BusHandle::spawn_with(Arc::new(|| {}), Box::new(f));
+        bus.send(BusCommand::Connect { adapter: AdapterChoice::SocketCan { name: NAME.into(), keep_unlisted: true, setup: true }, channel: 0, bitrate, listen_only: false });
+        let mut v = Vec::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            match bus.try_recv() {
+                Some(e) => {
+                    let done = matches!(e, BusEvent::Error(_) | BusEvent::Connected { .. });
+                    v.push(e);
+                    if done {
+                        break;
+                    }
+                }
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        (v, log)
+    }
+
+    fn error(v: &[BusEvent]) -> String {
+        v.iter().find_map(|e| if let BusEvent::Error(s) = e { Some(s.clone()) } else { None }).unwrap_or_else(|| panic!("no error: {v:?}"))
+    }
+
+    #[test]
+    fn match_makes_no_call() {
+        let (v, log) = connect(vec![at(500_000, false)], Ok(0), Bitrate::K500);
+        let l = log.lock().unwrap();
+        assert_eq!((l.reads, l.runs.len()), (1, 0));
+        // The open was reached (the fake interface does not exist).
+        assert!(error(&v).contains("no CAN interface vcanfake9"), "{v:?}");
+        assert!(v.iter().any(|e| matches!(e, BusEvent::SocketCanStates(s) if s[0].bitrate == Some(500_000))), "{v:?}");
+    }
+
+    #[test]
+    fn mismatch_makes_one_call_then_reads_again() {
+        let (v, log) = connect(vec![at(250_000, false), at(500_000, false)], Ok(0), Bitrate::K500);
+        let l = log.lock().unwrap();
+        assert_eq!(l.reads, 2);
+        let want = pkexec_argv(NAME, &Plan::Configure { bitrate: 500_000, listen_only: false }, &[NAME.to_string()]).unwrap();
+        assert_eq!(l.runs, vec![want]);
+        assert!(v.iter().any(|e| matches!(e, BusEvent::Info(s) if s.starts_with("Waiting for the password dialog"))), "{v:?}");
+        assert!(error(&v).contains("no CAN interface vcanfake9"), "{v:?}");
+    }
+
+    #[test]
+    fn cancelled_gives_the_text_and_no_open() {
+        let (v, log) = connect(vec![at(250_000, false)], Ok(126), Bitrate::K500);
+        let l = log.lock().unwrap();
+        assert_eq!((l.reads, l.runs.len()), (1, 1));
+        let e = error(&v);
+        assert!(e.starts_with("connect failed: not authorised: the interface was not changed. Run: sudo ip link set vcanfake9 down"), "{e}");
+        assert!(!e.contains("no CAN interface"), "{e}");
+        assert!(!v.iter().any(|e| matches!(e, BusEvent::Connected { .. })));
     }
 }

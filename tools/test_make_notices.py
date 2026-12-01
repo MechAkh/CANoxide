@@ -3,18 +3,23 @@
     py -3 -B tools\\test_make_notices.py
 
 Builds fixture cargo metadata and fixture crate folders in a temp folder.
-The last test checks the real THIRD-PARTY-NOTICES.txt at the repository root
-(when it exists) for the Windows user name.
+The platform tests replace the cargo call with a stand-in function (no
+process starts). The last tests check the real THIRD-PARTY-NOTICES.txt and
+THIRD-PARTY-NOTICES-linux.txt at the repository root (when they exist) for
+the user name and local paths.
 """
 
 import io
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -239,21 +244,166 @@ class NoticesTest(unittest.TestCase):
         self.assertTrue(mn.uncommon(None))
 
 
-class RealOutputTest(unittest.TestCase):
-    """The generated file at the repository root holds no user name."""
+class FakeCargo:
+    """Stands in for subprocess.run of "cargo metadata": the JSON by --filter-platform."""
 
-    def test_no_user_name(self):
-        path = mn.DEFAULT_OUT
+    def __init__(self, by_target):
+        self.by_target = by_target
+        self.targets = []
+
+    def __call__(self, cmd, **kwargs):
+        target = cmd[cmd.index("--filter-platform") + 1]
+        self.targets.append(target)
+        data = json.dumps(self.by_target[target]).encode("utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout=data, stderr=b"")
+
+
+class PlatformTest(unittest.TestCase):
+    """--platform selects the cargo target, the program names and the default output."""
+
+    WIN = "x86_64-pc-windows-msvc"
+    LINUX = "x86_64-unknown-linux-gnu"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="notices_plat_")
+        fx = Fixture(self.tmp)
+        r = fx.root_id
+        both = fx.add("sharedcrate", "1.0.0", "MIT", files={"LICENSE": "shared text\n"})
+        only = fx.add("penguinonly", "0.3.0", "MIT", files={"LICENSE": "penguin text\n"})
+        fx.dep(r, both, None)
+        fx.dep(r, only, None)
+        linux = fx.meta()
+        win = json.loads(json.dumps(linux))
+        win["packages"] = [p for p in win["packages"] if p["id"] != only]
+        for n in win["resolve"]["nodes"]:
+            n["deps"] = [d for d in n["deps"] if d["pkg"] != only]
+        win["resolve"]["nodes"] = [n for n in win["resolve"]["nodes"] if n["id"] != only]
+        self.win_meta, self.linux_meta = win, linux
+        self.cargo = FakeCargo({self.WIN: win, self.LINUX: linux})
+        self.out = os.path.join(self.tmp, "NOTICES.txt")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_fake(self, *args):
+        with mock.patch.object(mn, "find_cargo", return_value="cargo"), \
+                mock.patch.object(mn.subprocess, "run", self.cargo):
+            return run_main(*args)
+
+    def read_out(self):
+        with open(self.out, "rb") as f:
+            return f.read().decode("utf-8")
+
+    def test_platform_table(self):
+        self.assertEqual(mn.PLATFORMS["windows"]["target"], self.WIN)
+        self.assertEqual(mn.PLATFORMS["linux"]["target"], self.LINUX)
+        self.assertEqual(mn.TARGET, self.WIN)
+        self.assertEqual(mn.DEFAULT_OUT, os.path.join(mn.ROOT, "THIRD-PARTY-NOTICES.txt"))
+        self.assertEqual(mn.PLATFORMS["windows"]["out"], mn.DEFAULT_OUT)
+        self.assertEqual(mn.PLATFORMS["linux"]["out"],
+                         os.path.join(mn.ROOT, "THIRD-PARTY-NOTICES-linux.txt"))
+
+    def test_default_is_windows(self):
+        code, _, _ = self.run_fake("--out", self.out, "--quiet")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.cargo.targets, [self.WIN])
+        text = self.read_out()
+        self.assertEqual(text, mn.render(self.win_meta))
+        self.assertEqual(text, mn.render(self.win_meta, "windows"))
+        self.assertIn("CANoxide.exe and canoxide-cli.exe contain code", text)
+        self.assertIn(self.WIN + " as Cargo.lock pins them", text)
+        self.assertIn("install folder.", text)
+
+    def test_explicit_windows_same_bytes(self):
+        self.run_fake("--out", self.out, "--quiet")
+        first = self.read_out()
+        code, _, _ = self.run_fake("--platform", "windows", "--out", self.out, "--quiet")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.read_out(), first)
+
+    def test_linux_target_and_text(self):
+        code, _, _ = self.run_fake("--platform", "linux", "--out", self.out, "--quiet")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.cargo.targets, [self.LINUX])
+        text = self.read_out()
+        self.assertIn("CANoxide and canoxide-cli contain code", text)
+        self.assertIn(self.LINUX + " as Cargo.lock pins them", text)
+        self.assertIn("program folder.", text)
+        self.assertNotIn(".exe", text)
+        self.assertNotIn(self.WIN, text)
+        self.assertNotIn("\r", text)
+
+    def test_linux_only_crate(self):
+        self.run_fake("--platform", "linux", "--out", self.out, "--quiet")
+        linux = self.read_out()
+        self.run_fake("--platform", "windows", "--out", self.out, "--quiet")
+        win = self.read_out()
+        for text in (linux, win):
+            self.assertIn("sharedcrate 1.0.0 (LICENSE)", text)
+        self.assertIn("penguinonly", linux)
+        self.assertIn("penguin text", linux)
+        self.assertIn("Crates: 2", linux)
+        self.assertNotIn("penguinonly", win)
+        self.assertNotIn("penguin text", win)
+        self.assertIn("Crates: 1", win)
+
+    def test_default_output_by_platform(self):
+        # --check reads the default file only and names it; nothing is written.
+        for plat, name in (("windows", "THIRD-PARTY-NOTICES.txt"),
+                           ("linux", "THIRD-PARTY-NOTICES-linux.txt")):
+            code, _, err = self.run_fake("--platform", plat, "--check", "--quiet")
+            self.assertEqual(code, 1, plat)
+            self.assertTrue(err.startswith(name + " is "), err)
+        code, _, err = self.run_fake("--check", "--quiet")
+        self.assertTrue(err.startswith("THIRD-PARTY-NOTICES.txt is "), err)
+        self.assertIn("run py -3 tools\\make_notices.py", err)
+
+    def test_check_and_metadata_with_linux(self):
+        meta_path = os.path.join(self.tmp, "linux.json")
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(self.linux_meta, f)
+        code, _, _ = run_main("--platform", "linux", "--metadata", meta_path,
+                              "--out", self.out, "--quiet")
+        self.assertEqual(code, 0)
+        code, _, _ = run_main("--platform", "linux", "--metadata", meta_path,
+                              "--out", self.out, "--check", "--quiet")
+        self.assertEqual(code, 0)
+        with open(self.out, "ab") as f:
+            f.write(b"x")
+        code, _, err = run_main("--platform", "linux", "--metadata", meta_path,
+                                "--out", self.out, "--check")
+        self.assertEqual(code, 1)
+        self.assertIn("out of date; run python3 tools/make_notices.py --platform linux", err)
+
+    def test_unknown_platform(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            mn.main(["--platform", "macos"])
+        self.assertEqual(cm.exception.code, 2)
+
+
+class RealOutputTest(unittest.TestCase):
+    """The generated files at the repository root hold no user name and no local path."""
+
+    def check_file(self, path):
         if not os.path.isfile(path):
-            self.skipTest("THIRD-PARTY-NOTICES.txt not generated yet")
-        user = os.environ.get("USERNAME", "")
-        if len(user) < 3:
-            self.skipTest("no usable USERNAME")
+            self.skipTest("%s not generated yet" % os.path.basename(path))
         with open(path, "rb") as f:
             text = f.read().decode("utf-8").lower()
-        self.assertNotIn(user.lower(), text)
-        self.assertNotIn(mn.ROOT.lower(), text)
-        self.assertNotIn(mn.ROOT.replace("\\", "/").lower(), text)
+        # The user name as a whole word: a short name can be part of a word.
+        for user in {os.environ.get("USERNAME", ""), os.environ.get("USER", "")}:
+            if len(user) >= 3:
+                self.assertIsNone(re.search(r"(?<![a-z0-9])%s(?![a-z0-9])"
+                                            % re.escape(user.lower()), text), user)
+        home = os.path.expanduser("~")
+        for d in (mn.ROOT, home):
+            self.assertNotIn(d.lower(), text)
+            self.assertNotIn(d.replace("\\", "/").lower(), text)
+
+    def test_no_user_name(self):
+        self.check_file(mn.DEFAULT_OUT)
+
+    def test_no_user_name_linux(self):
+        self.check_file(mn.PLATFORMS["linux"]["out"])
 
 
 if __name__ == "__main__":

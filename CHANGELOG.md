@@ -3,10 +3,72 @@
 The notable changes of each release. The release pages on GitHub have the
 download files and their SHA-256 checksums.
 
-## Unreleased
+## 0.7.0 (2026-12-01)
+
+### New
+
+- **Linux x86-64:** the GUI (`CANoxide`) and the CLI (`canoxide-cli`) build
+  and run on Linux, next to Windows. Developed and tested on Ubuntu 26.04
+  (Wayland session); other distributions are not tested. No macOS port.
+  The release will have `CANoxide-<version>-linux-x86_64.tar.gz` with both
+  programs, the licence, the third-party notices and the font licences (no
+  installer), and its checksum in `SHA256SUMS-linux.txt`. The
+  update check is Windows only in this version.
+- **SocketCAN adapter (Linux):** one backend for every CAN interface with a
+  kernel driver (`can0`; PEAK, Kvaser and others) and for `vcan0`. The
+  channel list shows the CAN interfaces of the system, and a down
+  interface as "(down, not available)". Classic CAN only. On Linux the
+  adapters are Simulator, SocketCAN, SLCAN (TCP) and Log file; PEAK,
+  CANfox, Kvaser and SLCAN on a serial port stay Windows only.
+- **SocketCAN bit rate and listen-only from the GUI (Linux):** the bit rate
+  box is enabled for a CAN interface (`can0`) and shows the bit rate of an
+  interface that is up. Connect reads the interface (no root). When the
+  interface is down, or its bit rate or listen-only mode differs from the
+  Connect bar, CANoxide takes it down, sets the bit rate and listen-only,
+  and brings it up. This asks for the password in the dialog of the
+  desktop (`pkexec`, polkit) and affects every program that uses the
+  interface. Cancel or a wrong password: "not authorised: the interface
+  was not changed", with the manual `sudo ip link` command; nothing is
+  opened. Listen only now sets the listen-only mode of the controller, so
+  it does not acknowledge frames. A `vcan` interface has no bit rate: the
+  box shows "set by the system", and Connect only brings it up. A bit rate
+  that is not in the list (for example 83.333 kbit/s) is shown beside the
+  box and kept unless you pick one. The status and the bus load use the
+  real bit rate when it is known. New setting in Settings > Connection
+  (Linux only, on by default): "Let CANoxide set up the SocketCAN
+  interface"; off, Connect never asks for the password and a mismatch is
+  an error with the manual command. Needs `ip` (iproute2) and `pkexec`
+  with a polkit agent.
+- **SocketCAN in the CLI:** `--adapter socketcan --channel can0`. The CLI
+  never changes an interface and never asks for a password. Without
+  `--bitrate` it uses the interface as it is; a `--bitrate` that differs
+  from the bit rate of a `can` interface is a usage error (exit 2) that
+  names both values and the manual command. With `vcan` `--bitrate` has no
+  effect. `--adapter socketcan adapters` also shows the kind, the bit rate
+  and listen-only of each interface (null when unknown or `vcan`).
+- **Linux data folder:** `$XDG_DATA_HOME/canoxide`, else
+  `~/.local/share/canoxide`. No portable mode on Linux.
+- **Hardware test on Linux:** SocketCAN is tested with one PEAK PCAN-USB
+  (kernel driver `peak_usb`) at 500 kbit/s. With `canoxide-cli`: receive
+  of a live bus and the send of single frames, with the bit rate set by
+  hand. With the GUI on that `can0`: **Connect** with the password dialog
+  (`pkexec`), and a real change of the interface by CANoxide (listen-only
+  on and off at 500 kbit/s: down, set, up); Cancel of the dialog leaves
+  the interface unchanged; Connect on an interface that already matches
+  asks for nothing. The read of the interface state is tested on that
+  `can0` and on `vcan0`; the GUI on `vcan0` (connect, send, trace); the
+  decision logic and the texts with automatic tests. Not tested: a change
+  of the bit rate itself by CANoxide (only 500 kbit/s was used), and the
+  CLI `--bitrate` mismatch error on a real interface. Not tested on
+  hardware: the error states and bus off, an
+  interface that goes down while open, an SDO exchange with a real node,
+  other adapters (Kvaser and others), other bit rates, and SLCAN over TCP
+  with a real gateway.
 
 ### Changed
 
+- A settings file with an adapter kind that this system does not know now
+  loads with the Simulator and keeps the other settings (all systems).
 - The release files are built by GitHub Actions from the release tag, with SHA-256 checksums (`SHA256SUMS.txt`) and a build provenance attestation.
 
 ## 0.6.0 (2026-11-26)

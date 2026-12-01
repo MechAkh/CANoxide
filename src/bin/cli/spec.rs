@@ -21,12 +21,36 @@ pub struct Spec {
     pub example: &'static str,
 }
 
+/// `--adapter` and `--channel`: the vendor adapters and the COM port exist
+/// on Windows only.
+#[cfg(not(target_os = "linux"))]
+const ADAPTER_OPT: Opt = ("adapter", Some("sim|pcan|canfox|kvaser|slcan|replay"), "Adapter. Default sim (the built-in simulator; nothing touches hardware). pcan is a PEAK PCAN-USB, canfox an ifm CANfox (Sontheim driver), kvaser a Kvaser interface (CANlib), slcan an SLCAN device on a COM port or over TCP. replay plays back a log file (--file) and sends nothing.");
+#[cfg(not(target_os = "linux"))]
+const CHANNEL_OPT: Opt = ("channel", Some("usb1..usb8 | net | n | COM<n> | host:port"), "PCAN-USB channel (default usb1); with --adapter canfox the net number (default 105); with --adapter kvaser the CANlib channel number (default 0); with --adapter slcan a COM port (COM5) or host:port (192.168.1.10:2001, TCP), no default.");
+#[cfg(target_os = "linux")]
+const ADAPTER_OPT: Opt = ("adapter", Some("sim|socketcan|slcan|replay"), "Adapter. Default sim (the built-in simulator; nothing touches hardware). socketcan is a SocketCAN interface of the kernel (can0, vcan0; PEAK, Kvaser and other adapters with a Linux driver). slcan is an SLCAN network gateway over TCP. replay plays back a log file (--file) and sends nothing. pcan, canfox and kvaser need Windows drivers and are not available on Linux.");
+#[cfg(target_os = "linux")]
+const CHANNEL_OPT: Opt = ("channel", Some("can0 | host:port"), "With --adapter socketcan the interface name (can0, vcan0), no default. With --adapter slcan host:port (192.168.1.10:2001, TCP), no default. A COM port is not available on Linux.");
+#[cfg(not(target_os = "linux"))]
+const BITRATE_OPT: Opt = ("bitrate", Some("10k..1M"), "Bit rate: 10k 20k 50k 125k 250k 500k 800k 1M. Default 250k.");
+#[cfg(target_os = "linux")]
+const BITRATE_OPT: Opt = ("bitrate", Some("10k..1M"), "Bit rate: 10k 20k 50k 125k 250k 500k 800k 1M. Default 250k. With --adapter socketcan this program never changes the interface: without --bitrate the bit rate of the interface is used, and a --bitrate that differs from the bit rate of a can interface is a usage error (set it with sudo ip link set can0 down && sudo ip link set can0 type can bitrate 250000 && sudo ip link set can0 up).");
+
+#[cfg(not(target_os = "linux"))]
+const ADAPTERS_SUMMARY: &str = "The adapters. With --adapter pcan also the PCAN channels, with --adapter canfox the CANfox nets, with --adapter kvaser the Kvaser channels (the driver is asked; no channel is opened), with --adapter slcan the COM ports (no port is opened).";
+#[cfg(target_os = "linux")]
+const ADAPTERS_SUMMARY: &str = "The adapters of this system: sim, socketcan and slcan (TCP). With --adapter socketcan also the CAN interfaces (from /sys/class/net) with their kind, bit rate and listen-only mode (read with ip -details; none is opened or changed). Nothing is opened.";
+#[cfg(not(target_os = "linux"))]
+const SAFETY_ADAPTER: &str = "The default adapter is the simulator: nothing touches hardware unless --adapter pcan, canfox, kvaser or slcan is given.";
+#[cfg(target_os = "linux")]
+const SAFETY_ADAPTER: &str = "The default adapter is the simulator: nothing touches hardware unless --adapter socketcan or slcan is given.";
+
 pub const GLOBAL: &[Opt] = &[
-    ("adapter", Some("sim|pcan|canfox|kvaser|slcan|replay"), "Adapter. Default sim (the built-in simulator; nothing touches hardware). pcan is a PEAK PCAN-USB, canfox an ifm CANfox (Sontheim driver), kvaser a Kvaser interface (CANlib), slcan an SLCAN device on a COM port or over TCP. replay plays back a log file (--file) and sends nothing."),
+    ADAPTER_OPT,
     ("file", Some("log"), "Log file of --adapter replay: a trace CSV written by CANoxide, a candump log, a PEAK .trc (file version 1.0 to 3.0) or a Vector .asc file. The format is found from the content."),
     ("speed", Some("max|factor"), "Replay speed: max (as fast as possible, the default) or a factor of the log time (1 = real time)."),
-    ("channel", Some("usb1..usb8 | net | n | COM<n> | host:port"), "PCAN-USB channel (default usb1); with --adapter canfox the net number (default 105); with --adapter kvaser the CANlib channel number (default 0); with --adapter slcan a COM port (COM5) or host:port (192.168.1.10:2001, TCP), no default."),
-    ("bitrate", Some("10k..1M"), "Bit rate: 10k 20k 50k 125k 250k 500k 800k 1M. Default 250k."),
+    CHANNEL_OPT,
+    BITRATE_OPT,
     ("node", Some("1..127"), "Node-ID of the device. Default 1. With the simulator, also the ID of the simulated node."),
     ("eds", Some("file"), "EDS/DCF: names and types in the output, and the dictionary of the simulated node."),
     ("listen-only", None, "Open the channel listen-only. Every command that transmits fails with exit code 2 before anything is opened."),
@@ -71,7 +95,7 @@ pub const COMMANDS: &[Spec] = &[
     Spec {
         name: "adapters",
         args: "",
-        summary: "The adapters. With --adapter pcan also the PCAN channels, with --adapter canfox the CANfox nets, with --adapter kvaser the Kvaser channels (the driver is asked; no channel is opened), with --adapter slcan the COM ports (no port is opened).",
+        summary: ADAPTERS_SUMMARY,
         sends: false,
         bus: false,
         options: &[],
@@ -579,7 +603,7 @@ pub fn schema(name: &str, version: &str) -> Value {
         "version": version,
         "description": "Command-line CANopen master for scripts and AI agents. Every result is one JSON object (monitor, watch and shell write JSON Lines).",
         "safety": [
-            "The default adapter is the simulator: nothing touches hardware unless --adapter pcan, canfox, kvaser or slcan is given.",
+            SAFETY_ADAPTER,
             "Nothing is sent on the bus unless the command transmits (\"sends\": true below).",
             "With --listen-only every command with \"sends\": true fails with exit code 2 before the adapter is opened.",
             "monitor and watch are bounded: --duration or --count is required."

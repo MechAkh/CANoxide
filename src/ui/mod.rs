@@ -34,6 +34,8 @@ mod update_notice;
 
 use crate::bus::{AdapterChoice, BusCommand, BusEvent, BusHandle};
 use crate::can::slcan::SlcanTarget;
+#[cfg(target_os = "linux")]
+use crate::can::socketcan;
 use crate::can::{pcan, sontheim, Bitrate, ChannelInfo};
 use crate::canopen::decode::{decode, DecodeContext};
 use crate::canopen::sdo::SdoRequest;
@@ -224,6 +226,14 @@ pub(crate) struct App {
     connect_text: String,
     channels: Vec<ChannelInfo>,
     channel_note: Option<String>,
+    /// SocketCAN (Linux): the state of the interfaces (`ip`), by name.
+    #[cfg(target_os = "linux")]
+    sc_states: HashMap<String, socketcan::IfState>,
+    /// SocketCAN: the user changed the bit rate box since the interface
+    /// state arrived (an unlisted bit rate of the interface is kept while
+    /// this is false).
+    #[cfg(target_os = "linux")]
+    sc_rate_touched: bool,
     /// Parsed EDS files by file name in `eds\`.
     eds_cache: HashMap<String, Result<Arc<ObjectDictionary>, String>>,
     selected_eds: Option<String>,
@@ -315,6 +325,10 @@ impl App {
             connect_text: String::new(),
             channels: Vec::new(),
             channel_note: None,
+            #[cfg(target_os = "linux")]
+            sc_states: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            sc_rate_touched: false,
             eds_cache: HashMap::new(),
             selected_eds: None,
             free_node: 1,
@@ -653,6 +667,18 @@ impl App {
                     return;
                 }
             },
+            #[cfg(target_os = "linux")]
+            AdapterKind::SocketCan => {
+                let name = self.settings.socketcan_if.trim();
+                if name.is_empty() {
+                    self.set_status("Choose a CAN interface first", true);
+                    return;
+                }
+                // The bus worker sets the interface up when it differs
+                // (password dialog), finds the interface index (or says that
+                // it is missing or down) and opens it.
+                (AdapterChoice::SocketCan { name: name.to_string(), keep_unlisted: !self.sc_rate_touched, setup: self.settings.socketcan_setup }, 0)
+            }
             AdapterKind::Replay => {
                 if self.settings.replay_file.trim().is_empty() {
                     self.set_status("Choose a log file first (Browse...)", true);
@@ -781,6 +807,8 @@ impl App {
                                 self.channel_note = match kind {
                                     AdapterKind::Peak | AdapterKind::Kvaser if v.is_empty() => Some("no available channel".to_string()),
                                     AdapterKind::SlcanSerial if v.is_empty() => Some("no COM port found".to_string()),
+                                    #[cfg(target_os = "linux")]
+                                    AdapterKind::SocketCan if v.is_empty() => Some("no CAN interface found".to_string()),
                                     _ => None,
                                 };
                                 self.channels = v;
@@ -821,6 +849,13 @@ impl App {
                 }
                 BusEvent::Error(s) => self.set_status(s, true),
                 BusEvent::Info(s) => self.set_status(s, false),
+                #[cfg(target_os = "linux")]
+                BusEvent::SocketCanStates(v) => {
+                    for st in v {
+                        self.sc_states.insert(st.name.clone(), st);
+                    }
+                    self.sync_socketcan_rate();
+                }
                 BusEvent::Frames(v) => {
                     for f in v {
                         let mut d = decode(&f, &self.decode_ctx);
@@ -1037,7 +1072,12 @@ impl App {
                     ui.close_menu();
                     self.diag_request = true;
                 }
-                if ui.button("Check for updates...").on_hover_text("Asks GitHub for the newest release; nothing is downloaded").clicked() {
+                // Linux: the check is the stub of update.rs (no network call).
+                #[cfg(not(target_os = "linux"))]
+                let tip = "Asks GitHub for the newest release; nothing is downloaded";
+                #[cfg(target_os = "linux")]
+                let tip = "Windows only in this version: on Linux nothing is asked";
+                if ui.button("Check for updates...").on_hover_text(tip).clicked() {
                     ui.close_menu();
                     let ctx = ui.ctx().clone();
                     self.manual_update_check(&ctx);
@@ -1085,6 +1125,73 @@ impl App {
         let _ = r;
     }
 
+    /// SocketCAN (Linux): the state of the chosen interface, if known.
+    #[cfg(target_os = "linux")]
+    fn sc_state(&self) -> Option<&socketcan::IfState> {
+        self.sc_states.get(self.settings.socketcan_if.trim())
+    }
+
+    /// SocketCAN: the bit rate box takes the bit rate of the chosen `can`
+    /// interface when it is up and the rate is in the list, so that Connect
+    /// on a running interface changes nothing by accident. The box counts
+    /// as untouched again.
+    #[cfg(target_os = "linux")]
+    fn sync_socketcan_rate(&mut self) {
+        if self.settings.adapter != AdapterKind::SocketCan {
+            return;
+        }
+        let rate = self.sc_state().filter(|s| s.is_can() && s.up).and_then(|s| s.bitrate).and_then(socketcan::listed_rate);
+        if let Some(b) = rate {
+            if self.settings.bitrate_kbit != b.kbit() {
+                self.settings.bitrate_kbit = b.kbit();
+                self.mark_settings();
+            }
+        }
+        self.sc_rate_touched = false;
+    }
+
+    /// SocketCAN (Linux): the CAN interfaces of this PC (sysfs); one that is
+    /// down is listed as not available. The name is saved, not the index.
+    #[cfg(target_os = "linux")]
+    fn socketcan_channel(&mut self, ui: &mut egui::Ui, locked: bool, what: &str) {
+        let p = theme::pal(ui);
+        let before = self.settings.socketcan_if.clone();
+        let label = |c: &ChannelInfo| if c.available { c.name.clone() } else { format!("{} (down, not available)", c.name) };
+        let cur = match self.channels.iter().find(|c| c.name == before) {
+            Some(c) => label(c),
+            None if before.trim().is_empty() => "Choose an interface".to_string(),
+            None => before.clone(),
+        };
+        theme::toolbar_group(ui, "cb_channel", |ui| {
+            ui.label(egui::RichText::new(what).small().color(p.text_secondary));
+            ui.add_enabled_ui(!locked, |ui| {
+                egui::ComboBox::from_id_salt("socketcan_if")
+                    .width(150.0)
+                    .selected_text(cur)
+                    .show_ui(ui, |ui| {
+                        if self.channels.is_empty() {
+                            ui.label("No CAN interface found");
+                        }
+                        for c in &self.channels {
+                            ui.selectable_value(&mut self.settings.socketcan_if, c.name.clone(), label(c));
+                        }
+                    })
+                    .response
+                    .on_hover_text("The CAN interfaces of this PC (can0, vcan0).");
+                if ui.small_button(icon::ARROW_COUNTER_CLOCKWISE).on_hover_text("List the CAN interfaces of this PC again (opens none, sends nothing)").clicked() {
+                    self.bus.send(BusCommand::ListChannels(AdapterKind::SocketCan));
+                }
+            });
+        });
+        if self.settings.socketcan_if != before {
+            self.mark_settings();
+            self.sync_socketcan_rate();
+        }
+        if let Some(n) = &self.channel_note {
+            ui.colored_label(p.warning, n);
+        }
+    }
+
     /// The adapter controls of the connection bar, in a wrapping row. A
     /// label and its control are one group, so that they wrap together.
     fn connection_bar_start(&mut self, ui: &mut egui::Ui) {
@@ -1113,8 +1220,16 @@ impl App {
             AdapterKind::Replay => "File",
             AdapterKind::SlcanSerial => "Port",
             AdapterKind::SlcanTcp => "Address",
+            #[cfg(target_os = "linux")]
+            AdapterKind::SocketCan => "Interface",
             _ => "Channel",
         };
+        // SocketCAN (Linux): the interface picker; the system sets the bit
+        // rate and the interface mode.
+        #[cfg(target_os = "linux")]
+        let socketcan = self.settings.adapter == AdapterKind::SocketCan;
+        #[cfg(not(target_os = "linux"))]
+        let socketcan = false;
         if replay {
             ui.label(egui::RichText::new(what).small().color(p.text_secondary));
             self.replay_file_picker(ui, locked);
@@ -1245,6 +1360,9 @@ impl App {
             if !t.is_empty() && !matches!(SlcanTarget::parse(t), Ok(SlcanTarget::Tcp(_))) {
                 ui.colored_label(p.warning, "not host:port");
             }
+        } else if socketcan {
+            #[cfg(target_os = "linux")]
+            self.socketcan_channel(ui, locked, what);
         } else {
             theme::toolbar_group(ui, "cb_channel", |ui| {
                 ui.label(egui::RichText::new(what).small().color(p.text_secondary));
@@ -1253,22 +1371,85 @@ impl App {
         }
 
         let br = self.settings.bitrate_kbit;
+        let listen_default = "Open the channel in listen-only mode; every send control is disabled";
+        // SocketCAN (Linux): the box is enabled for a `can` interface that
+        // Connect may set up; disabled for vcan, another kind or an unknown
+        // state (the box then shows the real bit rate or "set by the
+        // system").
+        #[cfg(target_os = "linux")]
+        let (rate_on, rate_cur, rate_note, rate_tip, listen_tip) = if socketcan {
+            let name = self.settings.socketcan_if.trim();
+            let name = if name.is_empty() { "can0" } else { name };
+            let st = self.sc_state().cloned();
+            let is_can = st.as_ref().is_some_and(|s| s.is_can());
+            let is_vcan = st.as_ref().is_some_and(|s| s.is_vcan());
+            let real = st.as_ref().filter(|s| s.is_can()).and_then(|s| s.bitrate);
+            let setup = self.settings.socketcan_setup;
+            let on = is_can && setup;
+            let cur = if on {
+                Bitrate::from_kbit(br).map(|b| b.label()).unwrap_or_else(|| format!("{br} kbit/s"))
+            } else {
+                real.map(socketcan::rate_text).unwrap_or_else(|| socketcan::BITRATE_TEXT.to_string())
+            };
+            // A bit rate of the interface that is not in the list.
+            let note = real.filter(|b| on && socketcan::listed_rate(*b).is_none()).map(|b| format!("{name}: {}", socketcan::rate_text(b)));
+            let rate = Bitrate::from_kbit(br).unwrap_or(Bitrate::K250);
+            let tip = if is_vcan {
+                "A virtual interface (vcan) has no bit rate.".to_string()
+            } else if on {
+                format!(
+                    "The bit rate of {name}. Connect asks for the password when it must change the interface. Changing the bit rate takes {name} down for a moment and affects every program that uses it."
+                )
+            } else if is_can {
+                format!("Settings > Connection: CANoxide does not set up the interface. Set the bit rate yourself: {}", socketcan::up_command(name, rate))
+            } else {
+                format!("The system sets the bit rate of a SocketCAN interface: {}", socketcan::up_command(name, rate))
+            };
+            let listen = if on {
+                format!(
+                    "Sets the CAN controller of {name} to listen-only mode: it sends nothing, not even an acknowledge. Every send control is disabled. Connect asks for the password when the mode must change."
+                )
+            } else if is_vcan {
+                "This program sends nothing and every send control is disabled. A virtual interface has no controller mode.".to_string()
+            } else {
+                format!(
+                    "This program sends nothing and every send control is disabled. The CAN controller still acknowledges frames unless the interface itself is in listen-only mode: sudo ip link set {name} type can listen-only on"
+                )
+            };
+            (on, cur, note, tip, listen)
+        } else {
+            (true, Bitrate::from_kbit(br).map(|b| b.label()).unwrap_or_else(|| format!("{br} kbit/s")), None, String::new(), listen_default.to_string())
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (rate_on, rate_cur, rate_note, rate_tip, listen_tip): (bool, String, Option<String>, String, String) =
+            (true, Bitrate::from_kbit(br).map(|b| b.label()).unwrap_or_else(|| format!("{br} kbit/s")), None, String::new(), listen_default.to_string());
         theme::toolbar_group(ui, "cb_bitrate", |ui| {
             ui.label(egui::RichText::new("Bitrate").small().color(p.text_secondary));
             ui.add_enabled_ui(!locked, |ui| {
-                let cur = Bitrate::from_kbit(br).map(|b| b.label()).unwrap_or_else(|| format!("{br} kbit/s"));
-                egui::ComboBox::from_id_salt("bitrate").width(110.0).selected_text(cur).show_ui(ui, |ui| {
-                    for b in Bitrate::ALL {
-                        ui.selectable_value(&mut self.settings.bitrate_kbit, b.kbit(), b.label());
+                ui.add_enabled_ui(rate_on, |ui| {
+                    let r = egui::ComboBox::from_id_salt("bitrate").width(110.0).selected_text(rate_cur).show_ui(ui, |ui| {
+                        for b in Bitrate::ALL {
+                            ui.selectable_value(&mut self.settings.bitrate_kbit, b.kbit(), b.label());
+                        }
+                    });
+                    if !rate_tip.is_empty() {
+                        r.response.on_hover_text(&rate_tip).on_disabled_hover_text(&rate_tip);
                     }
                 });
-                if ui.checkbox(&mut self.settings.listen_only, "Listen only").on_hover_text("Open the channel in listen-only mode; every send control is disabled").changed() {
+                if let Some(n) = &rate_note {
+                    ui.label(egui::RichText::new(n).small().color(p.text_secondary)).on_hover_text("The bit rate of the interface is not in the list. Connect keeps it unless you pick another one.");
+                }
+                if ui.checkbox(&mut self.settings.listen_only, "Listen only").on_hover_text(&listen_tip).changed() {
                     self.settings_dirty = true;
                 }
             });
         });
         if self.settings.bitrate_kbit != br {
             self.mark_settings();
+            #[cfg(target_os = "linux")]
+            if socketcan {
+                self.sc_rate_touched = true;
+            }
         }
 
         if self.connected {
@@ -1365,9 +1546,21 @@ impl App {
                 AdapterKind::Kvaser => format!("channel {}", self.settings.kvaser_channel),
                 AdapterKind::SlcanSerial => self.settings.slcan_port.clone(),
                 AdapterKind::SlcanTcp => self.settings.slcan_tcp.trim().to_string(),
+                #[cfg(target_os = "linux")]
+                AdapterKind::SocketCan => self.settings.socketcan_if.trim().to_string(),
                 _ => pcan::channel_name(self.settings.channel as u16),
             };
             let br = Bitrate::from_kbit(self.settings.bitrate_kbit).map(|b| b.label()).unwrap_or_default();
+            // SocketCAN: the real bit rate of a `can` interface.
+            #[cfg(target_os = "linux")]
+            let br = if self.settings.adapter == AdapterKind::SocketCan {
+                match self.sc_state().filter(|s| s.is_can()).and_then(|s| s.bitrate) {
+                    Some(b) => socketcan::rate_text(b),
+                    None => format!("bit rate {}", socketcan::BITRATE_TEXT),
+                }
+            } else {
+                br
+            };
             format!("Connected · {} · {ch} · {br}{}", self.settings.adapter.label(), if self.listen_only_active { " · listen only" } else { "" })
         } else {
             "Not connected. Nothing is sent until you press a button.".to_string()
@@ -1528,7 +1721,20 @@ fn open_folder(p: &std::path::Path) {
     {
         let _ = std::process::Command::new("explorer").arg(p).spawn();
     }
-    #[cfg(not(windows))]
+    // Linux: the file manager of the desktop through xdg-open; a thread
+    // waits for it, so no zombie process stays. Never in the unit tests
+    // (no test may open a window).
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        use std::process::{Command, Stdio};
+        let p = p.to_path_buf();
+        let _ = std::thread::Builder::new().name("xdg-open".into()).spawn(move || {
+            if let Ok(mut c) = Command::new("xdg-open").arg(&p).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                let _ = c.wait();
+            }
+        });
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", not(test)))))]
     {
         let _ = p;
     }

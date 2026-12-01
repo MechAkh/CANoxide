@@ -149,9 +149,80 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  build-linux:
+    # The oldest Ubuntu runner: the binaries need the glibc of the build
+    # system or newer, so an old one runs on more Linux systems.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write      # Sigstore certificate for the attestation
+      attestations: write  # store the attestation
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Packages
+        # The build needs no -dev package (winit, wgpu and glutin load their
+        # system libraries at run time). mesa-vulkan-drivers gives the
+        # software Vulkan adapter (lavapipe) for the offscreen UI tests.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version --verbose
+          cargo --version
+          ldd --version | head -n 1
+
+      - name: Version from Cargo.toml
+        id: version
+        run: |
+          v=$(python3 tools/package_linux.py version)
+          echo "Version $v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Release build
+        # Build paths are remapped so that no runner path ends up in the
+        # binaries: the home folder, the cargo home and the workspace.
+        run: python3 tools/package_linux.py build
+
+      - name: No runner path in the binaries
+        run: python3 tools/package_linux.py check-paths --needle "$GITHUB_WORKSPACE"
+
+      - name: Package and SHA256SUMS-linux.txt
+        run: |
+          python3 tools/package_linux.py package --out dist
+          ls -l dist
+
+      - name: Build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/CANoxide-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz
+
+      - name: Upload the workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CANoxide-${{ steps.version.outputs.version }}-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    needs: [build, build-linux]
     runs-on: windows-latest
     timeout-minutes: 15
     permissions:
@@ -177,11 +248,28 @@ jobs:
           name: CANoxide-${{ needs.build.outputs.version }}
           path: dist
 
+      - name: Download the Linux workflow artifact
+        # The same version name as the Windows build: a mismatch fails here.
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: CANoxide-${{ needs.build.outputs.version }}-linux-x86_64
+          path: dist
+
       - name: Check the files against SHA256SUMS.txt
         run: ./tools/release.ps1 -Action VerifySums -Dir dist -SumsFile dist\SHA256SUMS.txt
 
+      - name: Check the Linux file against SHA256SUMS-linux.txt
+        run: ./tools/release.ps1 -Action VerifySums -Dir dist -SumsFile dist\SHA256SUMS-linux.txt
+
       - name: Release notes
-        run: ./tools/release.ps1 -Action Notes -Version $env:VERSION -SumsFile dist\SHA256SUMS.txt -OutFile release-notes.md
+        # The SHA-256 block of the notes lists the Windows and the Linux files.
+        run: |
+          $sums = foreach ($f in 'dist\SHA256SUMS.txt', 'dist\SHA256SUMS-linux.txt') {
+              [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $f).ProviderPath)
+          }
+          $all = Join-Path (Get-Location).ProviderPath 'all-sums.txt'
+          [System.IO.File]::WriteAllText($all, ($sums -join ''), (New-Object System.Text.UTF8Encoding($false)))
+          ./tools/release.ps1 -Action Notes -Version $env:VERSION -SumsFile all-sums.txt -OutFile release-notes.md
 
       - name: Create the draft release
         env:
@@ -195,6 +283,7 @@ jobs:
           }
           gh release create $env:TAG `
               "dist\CANoxide-$env:VERSION-setup.exe" dist\CANoxide.exe dist\canoxide-cli.exe dist\SHA256SUMS.txt `
+              "dist\CANoxide-$env:VERSION-linux-x86_64.tar.gz" dist\SHA256SUMS-linux.txt `
               --repo $env:REPO --draft --verify-tag `
               --title "CANoxide $env:VERSION" --notes-file release-notes.md
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

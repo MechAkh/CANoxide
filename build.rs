@@ -2,6 +2,9 @@
 //! icon group 1, the one Explorer shows) and the version information from
 //! Cargo.toml. winresource finds rc.exe of the Windows SDK (MSVC) itself.
 
+// Off Windows the block below is compiled out, so the early return is the
+// last statement.
+#[cfg_attr(not(windows), allow(clippy::needless_return))]
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/icon/canoxide.ico");

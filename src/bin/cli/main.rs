@@ -3,7 +3,7 @@
 //! Every result is one JSON object on stdout (`monitor`, `watch` and
 //! `shell` write JSON Lines); `--text` gives tables for a human. The
 //! default adapter is the built-in simulator, so nothing touches hardware
-//! unless `--adapter pcan`, `canfox`, `kvaser` or `slcan` is given, and nothing is sent unless the command
+//! unless `--adapter pcan`, `canfox`, `kvaser`, `slcan` or (Linux) `socketcan` is given, and nothing is sent unless the command
 //! transmits. With `--listen-only` a transmitting command fails before the
 //! adapter is opened. `help --json` prints the full command schema.
 
@@ -14,6 +14,8 @@ use canoxide::can::kvaser::KvaserAdapter;
 use canoxide::can::pcan::{PcanAdapter, PCAN_USB_CHANNELS};
 use canoxide::can::sim::{builtin_dictionary, SimNode, BUILTIN_EDS};
 use canoxide::can::slcan::{SlcanAdapter, SlcanTarget};
+#[cfg(target_os = "linux")]
+use canoxide::can::socketcan::{self, SocketCanAdapter};
 use canoxide::can::sontheim::SontheimAdapter;
 use canoxide::can::Bitrate;
 use canoxide::canopen::types::parse_int;
@@ -152,7 +154,13 @@ pub struct Global {
     pub channel: u32,
     /// The COM port or `host:port` of `--adapter slcan` (needed to open it).
     pub slcan: Option<SlcanTarget>,
+    /// The interface name of `--adapter socketcan` (`can0`; needed to open it).
+    #[cfg(target_os = "linux")]
+    pub socketcan: Option<String>,
     pub bitrate: Bitrate,
+    /// `--bitrate` was given (not the default, not the device library).
+    #[cfg(target_os = "linux")]
+    pub bitrate_given: bool,
     pub node: u8,
     pub eds: Option<PathBuf>,
     pub listen_only: bool,
@@ -218,15 +226,37 @@ impl Global {
     /// `--file` is not a replay log.
     fn from_args(a: &Args, own_file: bool) -> Result<Global, CliError> {
         let adapter = a.get("adapter").unwrap_or("sim").to_ascii_lowercase();
-        if !["sim", "pcan", "canfox", "kvaser", "slcan", "replay"].contains(&adapter.as_str()) {
-            return Err(CliError::usage(format!("--adapter: '{adapter}' is not sim, pcan, canfox, kvaser, slcan or replay")));
+        // socketcan exists on Linux only; elsewhere it is an unknown adapter.
+        #[cfg(not(target_os = "linux"))]
+        let known: &[&str] = &["sim", "pcan", "canfox", "kvaser", "slcan", "replay"];
+        #[cfg(target_os = "linux")]
+        let known: &[&str] = &["sim", "socketcan", "pcan", "canfox", "kvaser", "slcan", "replay"];
+        if !known.contains(&adapter.as_str()) {
+            let (last, rest) = known.split_last().expect("not empty");
+            return Err(CliError::usage(format!("--adapter: '{adapter}' is not {} or {last}", rest.join(", "))));
         }
+        #[cfg(target_os = "linux")]
+        if ["pcan", "canfox", "kvaser"].contains(&adapter.as_str()) {
+            return Err(CliError::usage(format!(
+                "--adapter {adapter}: not available on Linux (it needs the Windows driver DLL); use sim, socketcan (--channel can0), slcan (--channel host:port) or replay"
+            )));
+        }
+        // The interface name; checked when the adapter is opened.
+        #[cfg(target_os = "linux")]
+        let socketcan = match a.get("channel").filter(|_| adapter == "socketcan").map(str::trim) {
+            Some("") => return Err(CliError::usage("--channel: give the interface name (can0, vcan0)")),
+            c => c.map(str::to_string),
+        };
         let replay = adapter == "replay";
         let canfox = adapter == "canfox";
         let slcan = match a.get("channel").filter(|_| adapter == "slcan") {
             Some(c) => Some(SlcanTarget::parse(c).map_err(|e| CliError::usage(format!("--channel: {e}")))?),
             None => None,
         };
+        #[cfg(target_os = "linux")]
+        if let Some(SlcanTarget::Serial(p)) = &slcan {
+            return Err(CliError::usage(format!("--channel {p}: SLCAN on a serial port is not available on Linux; use --channel host:port (TCP)")));
+        }
         let file = if own_file { None } else { a.get("file").map(PathBuf::from) };
         if replay && file.is_none() {
             return Err(CliError::usage("--adapter replay needs --file <log> (a trace CSV of CANoxide or a candump log)"));
@@ -251,7 +281,7 @@ impl Global {
                 parse_net(a.get("channel").unwrap_or("105"))?
             } else if adapter == "kvaser" {
                 parse_kvaser_channel(a.get("channel").unwrap_or("0"))?
-            } else if adapter == "slcan" {
+            } else if adapter == "slcan" || adapter == "socketcan" {
                 0
             } else {
                 parse_channel(a.get("channel").unwrap_or("usb1"))?
@@ -268,6 +298,10 @@ impl Global {
             text: a.flag("text"),
             adapter,
             slcan,
+            #[cfg(target_os = "linux")]
+            socketcan,
+            #[cfg(target_os = "linux")]
+            bitrate_given: a.get("bitrate").is_some(),
         };
         if g.device.is_some() && g.data_dir.is_none() {
             return Err(CliError::usage("--device needs --data-dir (the data folder of the device library)"));
@@ -359,6 +393,31 @@ impl Ctx {
 
     /// The open session (opened on first use). Sends nothing.
     pub fn session(&mut self) -> Result<&mut Session, CliError> {
+        // SocketCAN (Linux): the interface by name. The CLI never changes an
+        // interface: a --bitrate that differs from the real bit rate of a
+        // `can` interface is a usage error (without --bitrate the bit rate
+        // of the interface is used).
+        #[cfg(target_os = "linux")]
+        if self.session.is_none() && self.g.adapter == "socketcan" {
+            let Some(name) = self.g.socketcan.clone() else {
+                return Err(CliError::usage("--adapter socketcan needs --channel <interface> (can0, vcan0; `--adapter socketcan adapters` lists them)"));
+            };
+            if self.g.bitrate_given {
+                if let Some(real) = socketcan::read_state(&name).filter(|s| s.is_can()).and_then(|s| s.bitrate) {
+                    let want = self.g.bitrate.kbit() * 1000;
+                    if real != want {
+                        return Err(CliError::usage(format!(
+                            "--bitrate {}: {name} runs at {}; this program does not change an interface. Leave out --bitrate, or set the bit rate yourself: sudo ip link set {name} down && sudo ip link set {name} type can bitrate {want} && sudo ip link set {name} up",
+                            self.g.bitrate.label(),
+                            socketcan::rate_text(real)
+                        )));
+                    }
+                }
+            }
+            let index = socketcan::interface_index(&name).map_err(|e| CliError::new("adapter", e.0))?;
+            let s = Session::open(Box::new(SocketCanAdapter::new()), index, self.g.bitrate, self.g.listen_only).map_err(|e| CliError::new("adapter", format!("open: {e}")))?;
+            self.session = Some(s);
+        }
         if self.session.is_none() {
             let s = if self.is_sim() {
                 let node = match &self.od {

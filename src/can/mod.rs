@@ -1,7 +1,8 @@
 //! CAN frame model and the adapter trait. Classic CAN only (no CAN FD).
 
 // `unsafe` code is only in the PCAN, Sontheim and Kvaser FFI modules, the
-// COM port of the SLCAN module and the Win32 queries of ui::diag.
+// COM port of the SLCAN module, the SocketCAN socket (Linux) and the Win32
+// queries of ui::diag.
 #[allow(unsafe_code)]
 pub mod kvaser;
 #[allow(unsafe_code)]
@@ -9,6 +10,9 @@ pub mod pcan;
 pub mod sim;
 #[allow(unsafe_code)]
 pub mod slcan;
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub mod socketcan;
 #[allow(unsafe_code)]
 pub mod sontheim;
 
@@ -302,7 +306,8 @@ impl Bitrate {
 /// A channel that an adapter offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelInfo {
-    /// Adapter specific handle (PCAN: the TPCANHandle; CANfox: the net number).
+    /// Adapter specific handle (PCAN: the TPCANHandle; CANfox: the net number;
+    /// SocketCAN: the interface index).
     pub handle: u32,
     pub name: String,
     pub available: bool,

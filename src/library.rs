@@ -140,9 +140,29 @@ fn join_note(a: Option<String>, b: String) -> Option<String> {
     })
 }
 
+/// Folder name inside the XDG data folder (Linux).
+#[cfg(target_os = "linux")]
+pub const XDG_DIR_NAME: &str = "canoxide";
+
+/// The data folder on Linux: `<xdg_data_home>/canoxide` when
+/// `XDG_DATA_HOME` is set and absolute, else `<home>/.local/share/canoxide`.
+/// `None` when neither gives a folder. Nothing is created here.
+#[cfg(target_os = "linux")]
+pub fn xdg_data_dir(xdg_data_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(x) = xdg_data_home.map(Path::new).filter(|p| p.is_absolute()) {
+        return Some(x.join(XDG_DIR_NAME));
+    }
+    home.map(Path::new).filter(|p| p.is_absolute()).map(|h| h.join(".local").join("share").join(XDG_DIR_NAME))
+}
+
 /// The data folder of the running exe (`resolve_data_dir` with the exe
-/// folder and `%APPDATA%`).
+/// folder and `%APPDATA%`). On Linux the XDG data folder (`xdg_data_dir`);
+/// only without `HOME` the rule of the exe folder applies.
 pub fn default_data_dir() -> Result<DataDirInfo, LibError> {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = xdg_data_dir(std::env::var_os("XDG_DATA_HOME").as_deref(), std::env::var_os("HOME").as_deref()) {
+        return Ok(DataDirInfo { path, mode: DataDirMode::Installed, note: None });
+    }
     let exe = std::env::current_exe().map_err(|e| LibError(format!("exe path unknown: {e}")))?;
     let dir = exe.parent().ok_or_else(|| LibError("exe has no folder".to_string()))?;
     Ok(resolve_data_dir(dir, std::env::var_os("APPDATA").as_deref()))

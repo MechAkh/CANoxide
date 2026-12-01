@@ -576,6 +576,8 @@ fn s2_connect_disconnect_reconnect() {
 /// Scenario 3: trace rows, counter, Pause, Clear, data view, Fixed, filters.
 /// The adapter picker offers the CANfox. The list is only opened and closed
 /// again: choosing an entry would ask its driver for the channel list.
+// Windows only: Linux does not offer PEAK and CANfox (s2_adapter_picker_linux).
+#[cfg(windows)]
 #[test]
 fn s2_adapter_picker_offers_canfox() {
     let tmp = TempDir::new("s2_canfox");
@@ -601,6 +603,8 @@ fn s2_adapter_picker_offers_canfox() {
 /// shows the host:port field, saved in the settings. Kvaser and SLCAN
 /// (serial) are not chosen (no driver is loaded, no COM port listed), and
 /// Connect is never pressed.
+// Windows only: Linux does not offer Kvaser and SLCAN (serial) (s2_adapter_picker_linux).
+#[cfg(windows)]
 #[test]
 fn s2_adapter_picker_offers_slcan_and_kvaser() {
     let tmp = TempDir::new("s2_slcan");
@@ -621,6 +625,175 @@ fn s2_adapter_picker_offers_slcan_and_kvaser() {
     assert!(!has(&h, "not host:port"), "a valid address is flagged\nUI:\n{}", dump(&h));
     set_text(&mut h, field, "gateway");
     assert!(has(&h, "not host:port"), "a bad address is not flagged\nUI:\n{}", dump(&h));
+}
+
+/// Linux: the adapter picker offers the simulator, SocketCAN, SLCAN (TCP)
+/// and the log file, and not PEAK, CANfox, Kvaser or SLCAN (serial)
+/// (Windows drivers or a COM port). "SocketCAN" lists the CAN interfaces of
+/// the PC (sysfs; none is opened), disables the bit rate box for a vcan
+/// interface, and saves the interface name. "SLCAN (TCP)"
+/// shows the host:port field, saved in the settings. Connect is never
+/// pressed.
+#[cfg(target_os = "linux")]
+#[test]
+fn s2_adapter_picker_linux() {
+    let tmp = TempDir::new("s2_linux");
+    let mut h = build(&tmp.data());
+    let offered = ["Simulator", "SocketCAN", "SLCAN (TCP)", "Log file (replay)"];
+    let hidden = ["PEAK PCAN", "CANfox", "Kvaser", "SLCAN (serial)"];
+    let before: Vec<Vec<NodeId>> = offered.iter().map(|l| buttons(&h, l)).collect();
+    let combo = right_of(&h, "Adapter", Role::ComboBox);
+    click_id(&mut h, combo);
+    for (l, b) in offered.iter().zip(&before) {
+        let new: Vec<NodeId> = buttons(&h, l).into_iter().filter(|id| !b.contains(id)).collect();
+        assert_eq!(new.len(), 1, "no {l} entry in the adapter list\nUI:\n{}", dump(&h));
+    }
+    for l in hidden {
+        assert!(buttons(&h, l).is_empty(), "{l} is offered on Linux\nUI:\n{}", dump(&h));
+    }
+    // SocketCAN: the interface picker; the bit rate box is disabled.
+    click_new_button(&mut h, "SocketCAN", &before[1]);
+    assert_eq!(h.state().settings.adapter, AdapterKind::SocketCan);
+    assert_eq!(h.state().settings.socketcan_if, "can0", "the default interface name");
+    // The listed interfaces (as the bus worker reports them): one up, one
+    // down; the down one is shown as not available. Choosing one saves
+    // its name.
+    let iface = right_of(&h, "Interface", Role::ComboBox);
+    assert!(!disabled(&h, iface));
+    // The answer of the bus worker to the list request comes first.
+    wait_for(&mut h, "the interface list", |h| !h.state().channels.is_empty() || h.state().channel_note.is_some());
+    {
+        let app = h.state_mut();
+        app.channels = vec![
+            crate::can::ChannelInfo { handle: 11, name: "vcan7".into(), available: true },
+            crate::can::ChannelInfo { handle: 12, name: "vcan8".into(), available: false },
+        ];
+        app.channel_note = None;
+        // Their state (as `ip` would give it).
+        app.sc_states.clear();
+        for (n, up) in [("vcan7", true), ("vcan8", false)] {
+            app.sc_states.insert(n.into(), crate::can::socketcan::IfState { name: n.into(), up, kind: "vcan".into(), ..Default::default() });
+        }
+    }
+    step2(&mut h);
+    let up = buttons(&h, "vcan7");
+    let down = buttons(&h, "vcan8 (down, not available)");
+    click_id(&mut h, iface);
+    assert_eq!(buttons(&h, "vcan8 (down, not available)").len(), down.len() + 1, "the down interface is not marked\nUI:\n{}", dump(&h));
+    click_new_button(&mut h, "vcan7", &up);
+    assert_eq!(h.state().settings.socketcan_if, "vcan7");
+    let rate = right_of(&h, "Bitrate", Role::ComboBox);
+    assert!(disabled(&h, rate), "the bit rate box is enabled for a vcan interface\nUI:\n{}", dump(&h));
+    // An empty list says so.
+    {
+        let app = h.state_mut();
+        app.channels.clear();
+        app.channel_note = Some("no CAN interface found".into());
+    }
+    step2(&mut h);
+    assert!(has(&h, "no CAN interface found"), "\nUI:\n{}", dump(&h));
+
+    // SLCAN (TCP): the host:port field; the bit rate box is enabled.
+    let before = buttons(&h, "SLCAN (TCP)");
+    let combo = right_of(&h, "Adapter", Role::ComboBox);
+    click_id(&mut h, combo);
+    click_new_button(&mut h, "SLCAN (TCP)", &before);
+    assert_eq!(h.state().settings.adapter, AdapterKind::SlcanTcp);
+    assert!(!disabled(&h, right_of(&h, "Bitrate", Role::ComboBox)));
+    let field = right_of(&h, "Address", Role::TextInput);
+    set_text(&mut h, field, "127.0.0.1:2001");
+    assert_eq!(h.state().settings.slcan_tcp, "127.0.0.1:2001");
+    assert!(!has(&h, "not host:port"), "a valid address is flagged\nUI:\n{}", dump(&h));
+    set_text(&mut h, field, "gateway");
+    assert!(has(&h, "not host:port"), "a bad address is not flagged\nUI:\n{}", dump(&h));
+}
+
+/// Linux, SocketCAN: the bit rate box is enabled for a `can` interface
+/// (it takes the bit rate of the interface when it is up and in the list)
+/// and disabled for a `vcan` interface; an unlisted bit rate of the
+/// interface shows beside the box and is kept until the user picks one.
+/// The interface states are fakes; Connect is never pressed. The setting
+/// "Let CANoxide set up the SocketCAN interface" exists and is on by
+/// default; off disables the box.
+#[cfg(target_os = "linux")]
+#[test]
+fn s2_socketcan_bitrate_box() {
+    use crate::can::socketcan::IfState;
+    let tmp = TempDir::new("s2_sc_rate");
+    let mut h = build(&tmp.data());
+    let before = buttons(&h, "SocketCAN");
+    let combo = right_of(&h, "Adapter", Role::ComboBox);
+    click_id(&mut h, combo);
+    click_new_button(&mut h, "SocketCAN", &before);
+    // The answer of the bus worker (the real interfaces) comes first; then
+    // fake interfaces and states replace it.
+    wait_for(&mut h, "the interface list", |h| !h.state().channels.is_empty() || h.state().channel_note.is_some());
+    let can = |up, bitrate| IfState { name: "canfake1".into(), up, kind: "can".into(), bitrate, listen_only: false, controller: None };
+    let set = |h: &mut H, s: IfState| {
+        let app = h.state_mut();
+        app.channels = vec![
+            crate::can::ChannelInfo { handle: 21, name: "canfake1".into(), available: s.up },
+            crate::can::ChannelInfo { handle: 22, name: "vcanfake2".into(), available: true },
+        ];
+        app.channel_note = None;
+        app.sc_states.clear();
+        app.sc_states.insert("vcanfake2".into(), IfState { name: "vcanfake2".into(), up: true, kind: "vcan".into(), ..Default::default() });
+        app.sc_states.insert("canfake1".into(), s);
+        app.settings.socketcan_if = "canfake1".into();
+        app.sync_socketcan_rate();
+    };
+    set(&mut h, can(true, Some(125_000)));
+    step2(&mut h);
+    let rate = right_of(&h, "Bitrate", Role::ComboBox);
+    assert!(!disabled(&h, rate), "the bit rate box is disabled for a can interface\nUI:\n{}", dump(&h));
+    assert_eq!(h.state().settings.bitrate_kbit, 125, "the box took the bit rate of the interface");
+    assert!(!h.state().sc_rate_touched);
+    // An unlisted bit rate: shown beside the box, the box keeps its value.
+    set(&mut h, can(true, Some(83_333)));
+    step2(&mut h);
+    assert!(has(&h, "canfake1: 83.333 kbit/s"), "\nUI:\n{}", dump(&h));
+    assert_eq!(h.state().settings.bitrate_kbit, 125);
+    // The user picks a bit rate: touched (Connect then sets it).
+    let before = buttons(&h, "500 kbit/s");
+    click_id(&mut h, rate);
+    click_new_button(&mut h, "500 kbit/s", &before);
+    assert_eq!(h.state().settings.bitrate_kbit, 500);
+    assert!(h.state().sc_rate_touched);
+    // vcan: disabled, "set by the system".
+    let iface = right_of(&h, "Interface", Role::ComboBox);
+    let before = buttons(&h, "vcanfake2");
+    click_id(&mut h, iface);
+    click_new_button(&mut h, "vcanfake2", &before);
+    assert_eq!(h.state().settings.socketcan_if, "vcanfake2");
+    assert!(!h.state().sc_rate_touched, "a new interface: the box is untouched again");
+    let rate = right_of(&h, "Bitrate", Role::ComboBox);
+    assert!(disabled(&h, rate), "the bit rate box is enabled for a vcan interface\nUI:\n{}", dump(&h));
+
+    // The setting: on by default, with its row in Settings > Connection.
+    assert!(h.state().settings.socketcan_setup);
+    h.state_mut().open_settings();
+    step2(&mut h);
+    h.state_mut().settings_dlg.as_mut().unwrap().search = "SocketCAN interface".into();
+    step2(&mut h);
+    assert!(has(&h, "Let CANoxide set up the SocketCAN interface"), "\nUI:\n{}", dump(&h));
+    assert!(has(&h, "pkexec"), "the help names the password dialog\nUI:\n{}", dump(&h));
+    // The check box of the row: right of its label; the long help text
+    // makes the row tall, so the box sits lower than one line.
+    let l = rect_id(&h, top_by_label(&h, "Let CANoxide set up the SocketCAN interface", Some(Role::Label)));
+    let boxes: Vec<NodeId> = h.query_all_by_role(Role::CheckBox).filter(|n| (rect_of(n).x0 > l.x1) && rect_of(n).x0 < l.x1 + 100.0 && (rect_of(n).y0 - l.y0) > -1.0 && (rect_of(n).y0 - l.y0) < 160.0).map(|n| n.id()).collect();
+    assert_eq!(boxes.len(), 1, "one check box in the row\nUI:\n{}", dump(&h));
+    assert!(toggled(&h, boxes[0]), "the setting is on by default");
+    // The Theme help says what System does on Linux.
+    h.state_mut().settings_dlg.as_mut().unwrap().search = "Theme".into();
+    step2(&mut h);
+    assert!(has(&h, "System is Dark on Linux: the desktop theme is not read."), "\nUI:\n{}", dump(&h));
+    h.state_mut().settings_dlg = None;
+    step2(&mut h);
+    // Off: the box of a can interface is disabled and shows its bit rate.
+    h.state_mut().settings.socketcan_setup = false;
+    set(&mut h, can(true, Some(250_000)));
+    step2(&mut h);
+    assert!(disabled(&h, right_of(&h, "Bitrate", Role::ComboBox)), "\nUI:\n{}", dump(&h));
 }
 
 #[test]
@@ -2981,7 +3154,7 @@ fn s33_app_icon() {
     click(&mut h, "About CANoxide");
     assert!(has_exact(&h, "CANoxide icon"), "About icon\nUI:\n{}", dump(&h));
     assert!(has_exact(&h, &format!("Version {}", crate::VERSION)));
-    assert_eq!(crate::VERSION, "0.6.0");
+    assert_eq!(crate::VERSION, "0.7.0");
 }
 
 // ------------------------------------------------------------ 0.3 replay
@@ -4076,7 +4249,10 @@ fn window_bars_do_not_overlap() {
         n += v.len();
         faults.extend(v.into_iter().take(12));
     };
-    let kinds = [AdapterKind::Simulator, AdapterKind::Peak, AdapterKind::Canfox, AdapterKind::Kvaser, AdapterKind::SlcanSerial, AdapterKind::SlcanTcp, AdapterKind::Replay];
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut kinds = vec![AdapterKind::Simulator, AdapterKind::Peak, AdapterKind::Canfox, AdapterKind::Kvaser, AdapterKind::SlcanSerial, AdapterKind::SlcanTcp, AdapterKind::Replay];
+    #[cfg(target_os = "linux")]
+    kinds.push(AdapterKind::SocketCan);
     for kind in kinds {
         {
             let app = h.state_mut();
@@ -4317,7 +4493,11 @@ fn u5_update_setting() {
     assert!(h.state().settings.update_check);
     click_role(&mut h, Role::Button, "Settings");
     assert!(has(&h, "  Updates") && has_exact(&h, "Check for updates at start"), "\nUI:\n{}", dump(&h));
+    #[cfg(windows)]
     assert!(has(&h, "Asks GitHub for the newest release, at most once a day. Nothing else is sent."));
+    // Linux: the check is Windows only (the stub of update.rs).
+    #[cfg(target_os = "linux")]
+    assert!(has(&h, "Windows only in this version: on Linux nothing is asked."));
     if let Some(d) = h.state_mut().settings_dlg.as_mut() {
         d.search = "Check for updates".into();
     }
@@ -4333,4 +4513,74 @@ fn u5_update_setting() {
     drop(h);
     let (s, _) = Settings::load(&tmp.data());
     assert!(!s.update_check, "setting not saved");
+}
+
+/// Linux, on a vcan interface (`CANOXIDE_VCAN=vcan0`): the GUI connects
+/// through the normal Connect path, a frame of the transmit view shows
+/// once in the trace, and PNGs of the connection bar and the full window
+/// go to `target/screens/`. The setting "Let CANoxide set up the SocketCAN
+/// interface" is off here, so the test never calls pkexec.
+/// Run: `CANOXIDE_VCAN=vcan0 cargo test socketcan_vcan_ -- --ignored`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn socketcan_vcan_screenshots() {
+    let n = match std::env::var("CANOXIDE_VCAN") {
+        Ok(n) if !n.trim().is_empty() => n.trim().to_string(),
+        _ => {
+            eprintln!("skipped: set CANOXIDE_VCAN to a vcan interface (CANOXIDE_VCAN=vcan0) to run this test");
+            return;
+        }
+    };
+    assert!(n.starts_with("vcan"), "CANOXIDE_VCAN={n}: only a vcan interface may be used by the tests");
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("screens");
+    std::fs::create_dir_all(&out).unwrap();
+    let shot = |h: &mut H, name: &str| {
+        step2(h);
+        let img = h.render().unwrap_or_else(|e| panic!("wgpu render of {name} failed: {e}"));
+        img.save(out.join(format!("{name}.png"))).unwrap_or_else(|e| panic!("{name}.png not written: {e}"));
+    };
+    let scene = |w: f32, ht: f32, name: &str| -> (TempDir, H) {
+        let tmp = TempDir::new(name);
+        preset(
+            &tmp.data(),
+            Settings { theme: Theme::Dark, adapter: AdapterKind::SocketCan, socketcan_if: n.clone(), socketcan_setup: false, update_check: false, ..Settings::default() },
+        );
+        let boot = Boot::load_dir(tmp.data());
+        let mut h: H = Harness::builder().with_size(egui::Vec2::new(w, ht)).wgpu().build_eframe(move |cc| App::new(cc, boot));
+        h.state_mut().first_layout = false;
+        // The interface list and its state (ip) arrive first.
+        wait_for(&mut h, "the interface list", |h| !h.state().channels.is_empty() || h.state().channel_note.is_some());
+        let up = h.state().sc_states.get(&n).is_some_and(|s| s.is_vcan() && s.up);
+        assert!(up, "{n} is not an up vcan interface: {:?}", h.state().sc_states.get(&n));
+        click(&mut h, "Connect");
+        let want = format!("Connected: SocketCAN {n}, bit rate {}", crate::can::socketcan::BITRATE_TEXT);
+        wait_for(&mut h, "connected", |h| has_exact(h, "Disconnect") && has_exact(h, &want));
+        (tmp, h)
+    };
+    // The full window: a frame of the transmit view, once in the trace.
+    {
+        let (_t, mut h) = scene(1280.0, 800.0, "shot_vcan_window");
+        only(&mut h, vec![Tab::TxList]);
+        let id = right_of(&h, "ID 0x", Role::TextInput);
+        set_text(&mut h, id, "5E1");
+        let data = right_of(&h, "Data", Role::TextInput);
+        set_text(&mut h, data, "C0 FE");
+        click(&mut h, "Send once");
+        only(&mut h, vec![Tab::Trace(1)]);
+        wait_for(&mut h, "the sent frame in the trace", |h| cob_count(h, 0x5E1) >= 1);
+        run_for(&mut h, Duration::from_millis(400));
+        assert_eq!(cob_count(&h, 0x5E1), 1, "the sent frame is not in the trace exactly once\nUI:\n{}", dump(&h));
+        assert!(!h.state().status_error, "status: {}", h.state().status);
+        side_by_side(&mut h, vec![Tab::TxList], vec![Tab::Trace(1)]);
+        shot(&mut h, "socketcan_vcan_window_dark");
+        click(&mut h, "Disconnect");
+    }
+    // The connection bar alone.
+    {
+        let (_t, mut h) = scene(1280.0, 120.0, "shot_vcan_bar");
+        only(&mut h, vec![Tab::Network]);
+        shot(&mut h, "socketcan_vcan_connection_bar_dark");
+        click(&mut h, "Disconnect");
+    }
 }

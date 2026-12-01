@@ -20,10 +20,24 @@ pub enum AdapterKind {
     SlcanSerial,
     /// SLCAN (Lawicel ASCII) over TCP.
     SlcanTcp,
+    /// A SocketCAN interface (`can0`, `vcan0`). Linux only; a settings file
+    /// of Linux read on another system loads as the simulator
+    /// (`adapter_or_simulator`).
+    #[cfg(target_os = "linux")]
+    SocketCan,
+}
+
+/// The `adapter` field of a settings file: a kind name that this build does
+/// not know (a file of the other system, a later version) loads as the
+/// simulator, and the other settings are kept.
+fn adapter_or_simulator<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AdapterKind, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(AdapterKind::deserialize(v).unwrap_or_default())
 }
 
 impl AdapterKind {
     /// In the order of the adapter picker.
+    #[cfg(not(target_os = "linux"))]
     pub const ALL: [AdapterKind; 7] = [
         AdapterKind::Simulator,
         AdapterKind::Peak,
@@ -34,6 +48,16 @@ impl AdapterKind {
         AdapterKind::Replay,
     ];
 
+    /// Linux: PEAK, CANfox and Kvaser need their Windows driver DLLs and
+    /// SLCAN (serial) a COM port, so the picker does not offer them.
+    #[cfg(target_os = "linux")]
+    pub const ALL: [AdapterKind; 4] = [AdapterKind::Simulator, AdapterKind::SocketCan, AdapterKind::SlcanTcp, AdapterKind::Replay];
+
+    /// The kind is offered on this system (it is in `ALL`).
+    pub fn is_available(self) -> bool {
+        Self::ALL.contains(&self)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             AdapterKind::Simulator => "Simulator",
@@ -43,6 +67,8 @@ impl AdapterKind {
             AdapterKind::Kvaser => "Kvaser",
             AdapterKind::SlcanSerial => "SLCAN (serial)",
             AdapterKind::SlcanTcp => "SLCAN (TCP)",
+            #[cfg(target_os = "linux")]
+            AdapterKind::SocketCan => "SocketCAN",
         }
     }
 }
@@ -103,6 +129,7 @@ pub struct Settings {
     pub sdo_timeout_ms: u64,
     pub scan_timeout_ms: u64,
     pub trace_capacity: usize,
+    #[serde(deserialize_with = "adapter_or_simulator")]
     pub adapter: AdapterKind,
     pub channel: u32,
     pub bitrate_kbit: u32,
@@ -189,6 +216,15 @@ pub struct Settings {
     pub slcan_tcp: String,
     /// The channel number of the Kvaser adapter.
     pub kvaser_channel: u32,
+    /// The interface name of the SocketCAN adapter (Linux), for example
+    /// `can0`; the name, not the index (the index can change at a reboot).
+    #[cfg(target_os = "linux")]
+    pub socketcan_if: String,
+    /// Connect sets the bit rate and the listen-only mode of a SocketCAN
+    /// interface and brings it up (the password dialog, `pkexec`). Off:
+    /// never; a difference is an error with the manual command (Linux).
+    #[cfg(target_os = "linux")]
+    pub socketcan_setup: bool,
     // ---- 0.5 + ----
     /// Messages view: where the bit view of the selected row is shown.
     pub msg_detail_pos: DetailPos,
@@ -346,6 +382,10 @@ impl Default for Settings {
             slcan_port: String::new(),
             slcan_tcp: String::new(),
             kvaser_channel: 0,
+            #[cfg(target_os = "linux")]
+            socketcan_if: "can0".to_string(),
+            #[cfg(target_os = "linux")]
+            socketcan_setup: true,
             msg_detail_pos: DetailPos::Bottom,
             sim_extended_demo: false,
             ext_protocol: ExtProtocol::J1939,
@@ -409,6 +449,10 @@ impl Settings {
         }
         if !(1.0..=120.0).contains(&self.sparkline_s) {
             self.sparkline_s = 10.0;
+        }
+        // A file of the other system can name a kind this one does not offer.
+        if !self.adapter.is_available() {
+            self.adapter = AdapterKind::Simulator;
         }
     }
 }
@@ -477,6 +521,86 @@ mod tests {
         assert!(err.is_none(), "{err:?}");
         assert!(old.sim_extended_demo);
         assert_eq!(old.ext_protocol, ExtProtocol::J1939);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A settings file of the other system names a kind this one does not
+    /// offer: it loads, the kind falls back to the simulator and the other
+    /// settings stay.
+    #[test]
+    fn adapter_kind_not_on_this_system_falls_back() {
+        let dir = temp("kind");
+        for kind in [AdapterKind::Peak, AdapterKind::Canfox, AdapterKind::Kvaser, AdapterKind::SlcanSerial, AdapterKind::SlcanTcp, AdapterKind::Replay] {
+            let s = Settings { adapter: kind, msg_decimal: true, sdo_timeout_ms: 750, slcan_tcp: "192.0.2.1:2001".into(), ..Settings::default() };
+            s.save(&dir).unwrap();
+            let (back, err) = Settings::load(&dir);
+            assert!(err.is_none(), "{err:?}");
+            let want = if kind.is_available() { kind } else { AdapterKind::Simulator };
+            assert_eq!(back.adapter, want, "{kind:?}");
+            assert!(back.msg_decimal && back.sdo_timeout_ms == 750 && back.slcan_tcp == "192.0.2.1:2001", "{kind:?}: other settings kept");
+        }
+        // Every kind in the picker is kept.
+        assert!(AdapterKind::ALL.iter().all(|k| k.is_available()));
+        assert!(AdapterKind::Simulator.is_available() && AdapterKind::SlcanTcp.is_available() && AdapterKind::Replay.is_available());
+        #[cfg(target_os = "linux")]
+        for kind in [AdapterKind::Peak, AdapterKind::Canfox, AdapterKind::Kvaser, AdapterKind::SlcanSerial] {
+            assert!(!kind.is_available(), "{kind:?} is not offered on Linux");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(AdapterKind::ALL.len(), 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A kind name that this build does not know (the SocketCAN kind of a
+    /// Linux file on another system, a made-up kind, not a string) loads as
+    /// the simulator; the other settings are kept and no error is reported.
+    #[test]
+    fn unknown_adapter_kind_loads_as_simulator() {
+        let dir = temp("unknown_kind");
+        let file = |kind: &str| format!(r#"{{"adapter": {kind}, "msg_decimal": true, "sdo_timeout_ms": 750, "socketcan_if": "vcan3", "slcan_tcp": "192.0.2.1:2001"}}"#);
+        #[cfg(target_os = "linux")]
+        let socketcan = AdapterKind::SocketCan;
+        #[cfg(not(target_os = "linux"))]
+        let socketcan = AdapterKind::Simulator;
+        for (kind, want) in [("\"SocketCan\"", socketcan), ("\"FluxCapacitor\"", AdapterKind::Simulator), ("42", AdapterKind::Simulator), ("null", AdapterKind::Simulator), ("\"SlcanTcp\"", AdapterKind::SlcanTcp)] {
+            std::fs::write(dir.join(SETTINGS_FILE), file(kind)).unwrap();
+            let (s, err) = Settings::load(&dir);
+            assert!(err.is_none(), "{kind}: {err:?}");
+            assert_eq!(s.adapter, want, "{kind}");
+            assert!(s.msg_decimal && s.sdo_timeout_ms == 750 && s.slcan_tcp == "192.0.2.1:2001", "{kind}: other settings kept");
+            #[cfg(target_os = "linux")]
+            assert_eq!(s.socketcan_if, "vcan3", "{kind}");
+        }
+        // No adapter field: the simulator (Linux: no socketcan_if field: can0).
+        std::fs::write(dir.join(SETTINGS_FILE), r#"{"msg_decimal": true}"#).unwrap();
+        let (s, err) = Settings::load(&dir);
+        assert!(err.is_none() && s.adapter == AdapterKind::Simulator && s.msg_decimal);
+        #[cfg(target_os = "linux")]
+        assert_eq!(s.socketcan_if, "can0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Linux: the SocketCAN kind is offered and saved with its interface name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn socketcan_kind_saved() {
+        let dir = temp("socketcan");
+        assert!(AdapterKind::SocketCan.is_available());
+        assert_eq!(AdapterKind::SocketCan.label(), "SocketCAN");
+        Settings { adapter: AdapterKind::SocketCan, socketcan_if: "vcan0".into(), ..Settings::default() }.save(&dir).unwrap();
+        let t = std::fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap();
+        assert!(t.contains("\"adapter\": \"SocketCan\"") && t.contains("\"socketcan_if\": \"vcan0\""), "{t}");
+        let (s, err) = Settings::load(&dir);
+        assert!(err.is_none());
+        assert_eq!((s.adapter, s.socketcan_if.as_str()), (AdapterKind::SocketCan, "vcan0"));
+        // The interface setup through the password dialog: on by default,
+        // saved when off, on for a file without the field.
+        assert!(Settings::default().socketcan_setup && s.socketcan_setup);
+        Settings { socketcan_setup: false, ..Settings::default() }.save(&dir).unwrap();
+        assert!(std::fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap().contains("\"socketcan_setup\": false"));
+        assert!(!Settings::load(&dir).0.socketcan_setup);
+        std::fs::write(dir.join(SETTINGS_FILE), r#"{"adapter": "SocketCan"}"#).unwrap();
+        assert!(Settings::load(&dir).0.socketcan_setup);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

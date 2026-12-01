@@ -1,6 +1,6 @@
 [package]
 name = "canoxide"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Portable CANopen bench tester: EDS browser, SDO client, NMT, bus trace"
 license = "MIT"
@@ -43,6 +43,20 @@ raw-window-handle = "0.6"
 # Storage_FileSystem, System_IO, Security) and its port list (System_Registry).
 # The update check (Networking_WinHttp, update.rs): one HTTPS GET, no new crate.
 windows-sys = { version = "0.59", features = ["Wdk_System_SystemServices", "Win32_Devices_Communication", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Linux only: the same eframe with the X11 and Wayland window backends
+# (winit has no backend on Linux without one); the Windows feature set
+# above does not change.
+eframe = { version = "0.31", default-features = false, features = ["x11", "wayland"] }
+# File dialogs through the XDG desktop portal (D-Bus), no GTK. The portal
+# client needs an async runtime: async-std, because zbus runs its own
+# executor thread with it; with tokio every dialog call would need a tokio
+# runtime around it (tokio::spawn panics without one).
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+# The SocketCAN backend (can/socketcan.rs): the raw CAN socket, poll and the
+# CAN structs; already in the tree on Linux (through winit and others).
+libc = "0.2"
 
 [target.'cfg(windows)'.build-dependencies]
 # App icon and version resource of both exes (build.rs); uses rc.exe of the

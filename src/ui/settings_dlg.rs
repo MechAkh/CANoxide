@@ -25,6 +25,13 @@ const SECTIONS: [(&str, &str); 10] = [
     ("Data folder", icon::FOLDER),
 ];
 
+/// The help of the Theme row. On Linux the window system gives no desktop
+/// theme (winit reads none on X11 or Wayland), so System is dark there.
+#[cfg(not(target_os = "linux"))]
+const THEME_HELP: &str = "System follows Windows.";
+#[cfg(target_os = "linux")]
+const THEME_HELP: &str = "System is Dark on Linux: the desktop theme is not read.";
+
 const SCALES: [f32; 8] = [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 /// The choices of the Trace and the Graph buffer size (frames / points per
 /// signal). A stored value outside the list stays until another is picked.
@@ -198,7 +205,7 @@ impl App {
                     };
                     // ---- Appearance
                     sec(ui, 0);
-                    if row(ui, &search, "Theme", "System follows Windows.", d.theme != def.theme, |ui| {
+                    if row(ui, &search, "Theme", THEME_HELP, d.theme != def.theme, |ui| {
                         for (t, l) in [(Theme::System, "System"), (Theme::Dark, "Dark"), (Theme::Light, "Light")] {
                             ui.selectable_value(&mut d.theme, t, l);
                         }
@@ -268,6 +275,19 @@ impl App {
                         ui.checkbox(&mut d.connect_on_start, "");
                     }) {
                         d.connect_on_start = def.connect_on_start;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if row(
+                        ui,
+                        &search,
+                        "Let CANoxide set up the SocketCAN interface",
+                        "Connect sets the bit rate and the listen-only mode of a CAN interface (can0) and brings it up when they differ from the connection bar; it asks for the password (pkexec). Off: Connect never changes an interface and names the sudo ip link command instead.",
+                        d.socketcan_setup != def.socketcan_setup,
+                        |ui| {
+                            ui.checkbox(&mut d.socketcan_setup, "");
+                        },
+                    ) {
+                        d.socketcan_setup = def.socketcan_setup;
                     }
                     if row(
                         ui,
@@ -471,7 +491,11 @@ impl App {
                     });
                     // ---- Updates
                     sec(ui, 8);
+                    #[cfg(not(target_os = "linux"))]
                     let tip = "Asks GitHub for the newest release, at most once a day. Nothing else is sent.";
+                    // Linux: the check is the stub of update.rs (no network call).
+                    #[cfg(target_os = "linux")]
+                    let tip = "Windows only in this version: on Linux nothing is asked.";
                     if row(ui, &search, "Check for updates at start", tip, d.update_check != def.update_check, |ui| {
                         ui.checkbox(&mut d.update_check, "").on_hover_text(tip);
                     }) {

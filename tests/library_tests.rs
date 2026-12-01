@@ -97,7 +97,12 @@ fn settings_round_trip_and_defaults() {
     assert_eq!(s, Settings::default());
     let mut s2 = s.clone();
     s2.sdo_timeout_ms = 500;
-    s2.adapter = AdapterKind::Peak;
+    #[cfg(windows)]
+    let kind = AdapterKind::Peak;
+    // Linux has no PEAK kind (it falls back to the simulator, below).
+    #[cfg(target_os = "linux")]
+    let kind = AdapterKind::SlcanTcp;
+    s2.adapter = kind;
     s2.listen_only = true;
     s2.active_device = Some("PMU".into());
     s2.save(&t.0).unwrap();
@@ -113,6 +118,8 @@ fn settings_round_trip_and_defaults() {
     fs::write(t.0.join("settings.json"), "{\"adapter\": \"Peak\", \"channel\": 82}").unwrap();
     let (s5, w) = Settings::load(&t.0);
     assert!(w.is_none());
+    #[cfg(windows)]
+    {
     assert_eq!((s5.adapter, s5.channel, s5.canfox_net), (AdapterKind::Peak, 82, 105));
     let mut s6 = s5.clone();
     s6.adapter = AdapterKind::Canfox;
@@ -120,6 +127,19 @@ fn settings_round_trip_and_defaults() {
     s6.save(&t.0).unwrap();
     let (s7, _) = Settings::load(&t.0);
     assert_eq!((s7.adapter, s7.channel, s7.canfox_net), (AdapterKind::Canfox, 82, 106));
+    }
+    // Linux: PEAK and CANfox are not offered; the kind falls back to the
+    // simulator and the other fields stay.
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!((s5.adapter, s5.channel, s5.canfox_net), (AdapterKind::Simulator, 82, 105));
+        let mut s6 = s5.clone();
+        s6.adapter = AdapterKind::Canfox;
+        s6.canfox_net = 106;
+        s6.save(&t.0).unwrap();
+        let (s7, _) = Settings::load(&t.0);
+        assert_eq!((s7.adapter, s7.channel, s7.canfox_net), (AdapterKind::Simulator, 82, 106));
+    }
 }
 
 #[test]

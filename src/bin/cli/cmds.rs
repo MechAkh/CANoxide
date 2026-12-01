@@ -2,11 +2,16 @@
 //! `CliError`; `monitor` and `watch` also write one JSON line per sample.
 
 use super::{parse_node, spec, Args, CliError, CmdResult, Ctx, CLI_NAME};
+#[cfg(not(target_os = "linux"))]
 use canoxide::can::kvaser::KvaserAdapter;
+#[cfg(not(target_os = "linux"))]
 use canoxide::can::pcan::PcanAdapter;
+#[cfg(not(target_os = "linux"))]
 use canoxide::can::slcan;
+#[cfg(not(target_os = "linux"))]
 use canoxide::can::sontheim::SontheimAdapter;
-use canoxide::can::{CanAdapter, CanFrame, CanId};
+use canoxide::can::CanAdapter;
+use canoxide::can::{CanFrame, CanId};
 use canoxide::canopen::decode::{j1939_id, DecodeContext, J1939Tracker, MsgClass, SdoBlockTracker};
 use canoxide::canopen::lss::{bit_timing_index, LssCommand, LssError, LssIdentity, LssResult, DEFAULT_LSS_TIMEOUT_MS};
 use canoxide::canopen::nmt::{nmt_frame, sync_frame, NmtCommand};
@@ -454,6 +459,7 @@ pub fn dispatch(ctx: &mut Ctx, name: &str, pos: &[String], a: &Args, out: &mut d
 
 // ---- commands ---------------------------------------------------------
 
+#[cfg(not(target_os = "linux"))]
 fn adapters(ctx: &mut Ctx, pos: &[String]) -> CmdResult {
     max_args(pos, 0)?;
     let mut list = vec![json!({
@@ -508,6 +514,51 @@ fn adapters(ctx: &mut Ctx, pos: &[String]) -> CmdResult {
         slcan["ports"] = Value::Array(slcan::list_com_ports().into_iter().map(Value::String).collect());
     }
     list.push(slcan);
+    Ok(json!({ "adapters": list }))
+}
+
+/// Linux: the simulator, SocketCAN and SLCAN over TCP (PEAK, CANfox, Kvaser
+/// and SLCAN on a COM port need Windows). No driver is asked, nothing is
+/// opened; with `--adapter socketcan` the CAN interfaces of sysfs are listed.
+#[cfg(target_os = "linux")]
+fn adapters(ctx: &mut Ctx, pos: &[String]) -> CmdResult {
+    max_args(pos, 0)?;
+    let mut socketcan = json!({
+        "name": "socketcan",
+        "description": "A SocketCAN interface of the kernel (can0, vcan0): PEAK, Kvaser and other adapters with a Linux driver. --channel is the interface name, no default. This program never changes an interface: set the bit rate yourself (sudo ip link set can0 up type can bitrate 250000). Without --bitrate the bit rate of the interface is used; a --bitrate that differs from it is a usage error. With --listen-only this program sends nothing, but the controller still acknowledges frames unless the interface is in listen-only mode. Interfaces are listed with --adapter socketcan, with their kind, bit rate and listen-only mode (read with ip; nothing is opened). Tested on vcan and on a PEAK PCAN-USB (send and receive); the error states and other adapters are not tested.",
+    });
+    if ctx.g.adapter == "socketcan" {
+        let mut a = canoxide::can::socketcan::SocketCanAdapter::new();
+        let list = a.list_channels().map_err(|e| CliError::new("adapter", e.0))?;
+        // The state of each interface from `ip` (no root); null fields when
+        // it cannot be read.
+        socketcan["interfaces"] = Value::Array(
+            list.iter()
+                .map(|c| {
+                    let st = canoxide::can::socketcan::read_state(&c.name);
+                    json!({
+                        "name": c.name,
+                        "index": c.handle,
+                        "up": c.available,
+                        "kind": st.as_ref().map(|s| s.kind.clone()).filter(|k| !k.is_empty()),
+                        "bitrate": st.as_ref().and_then(|s| s.bitrate),
+                        "listen_only": st.as_ref().filter(|s| s.is_can()).map(|s| s.listen_only),
+                    })
+                })
+                .collect(),
+        );
+    }
+    let list = vec![
+        json!({
+            "name": "sim",
+            "description": "Built-in simulated CANopen node (the default). Its state lives as long as the process; use `shell` for multi-step work.",
+        }),
+        socketcan,
+        json!({
+            "name": "slcan",
+            "description": "SLCAN (Lawicel ASCII) network gateway over TCP. --channel host:port. Not tested on hardware.",
+        }),
+    ];
     Ok(json!({ "adapters": list }))
 }
 

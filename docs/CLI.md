@@ -1,7 +1,7 @@
 # canoxide-cli: guide for scripts and AI agents
 
-`canoxide-cli.exe` is the command-line twin of the CANoxide GUI. It
-uses the same library: the same SDO client, PDO planner, DCF and LSS code,
+`canoxide-cli.exe` (`canoxide-cli` on Linux) is the command-line twin of
+the CANoxide GUI. It uses the same library: the same SDO client, PDO planner, DCF and LSS code,
 and the same simulator. It is built for scripts and for AI agents: every
 result is one JSON object, every error has a kind and an exit code, and the
 full command table is machine-readable.
@@ -24,9 +24,10 @@ canoxide-cli help sdo write  # one command
 
 ## Safety model
 
-Read this before you use `--adapter pcan`, `canfox`, `kvaser` or `slcan`.
+Read this before you use `--adapter pcan`, `canfox`, `kvaser`, `slcan` or
+`socketcan`.
 
-1. **The simulator is the default.** Without `--adapter pcan`, `canfox`, `kvaser` or `slcan` every command
+1. **The simulator is the default.** Without `--adapter pcan`, `canfox`, `kvaser` or `slcan` (on Linux: `socketcan` or `slcan`) every command
    runs against the built-in simulated node. Nothing touches hardware.
 2. **Nothing is sent unless a command transmits.** The schema marks each
    command with `"sends": true` or `false`. `monitor`, `eds ...`, `help`,
@@ -34,7 +35,10 @@ Read this before you use `--adapter pcan`, `canfox`, `kvaser` or `slcan`.
    request frame), so it is `"sends": true`.
 3. **`--listen-only` refuses every sending command** with exit code 2 and
    kind `listen_only`, *before* the adapter is opened. Use it to watch a
-   live machine without any risk of a frame from this tool.
+   live machine without any risk of a frame from this tool. With
+   `socketcan` this program does not change the mode of the interface, so
+   the controller still acknowledges frames unless the interface itself is
+   in listen-only mode (see SocketCAN below).
 4. **Bounded commands.** `monitor` and `watch` need `--duration` or
    `--count` (a replay ends with its log file). A cyclic `send` needs `--count` (at most 100000).
 5. **No state between commands** unless you give `--data-dir`. Each
@@ -56,8 +60,8 @@ before you write, and know what an NMT command does to a running machine.
 
 ## Simulator-first workflow
 
-Develop every script against the simulator, then add `--adapter pcan` (or `canfox`, `kvaser`, `slcan`)
-(and `--channel`, `--bitrate`, `--node`) only when the script is right.
+Develop every script against the simulator, then add `--adapter pcan` (or `canfox`, `kvaser`, `slcan`;
+on Linux `socketcan` or `slcan`) (and `--channel`, `--bitrate`, `--node`) only when the script is right.
 
 The simulated node: node-ID = `--node` (default 1), boots pre-operational,
 heartbeat every 1000 ms, TPDOs only when operational. Its dictionary
@@ -182,6 +186,15 @@ Global options: `--adapter sim|pcan|canfox|kvaser|slcan|replay`, `--file log`,
 a channel number (Kvaser, default 0) or `COM<n>` / `host:port` (SLCAN, no default),
 `--bitrate 10k..1M`, `--node 1..127`, `--eds file`, `--listen-only`,
 `--timeout ms` (SDO), `--data-dir dir`, `--device name`, `--text`.
+
+On Linux: `--adapter sim|socketcan|slcan|replay`, `--channel` the interface
+name (`can0`, `vcan0`; socketcan, no default) or `host:port` (slcan, TCP
+only, no default). With `socketcan` this program never changes the
+interface: without `--bitrate` it uses the bit rate of the interface, and
+a `--bitrate` that differs from the bit rate of a `can` interface is a
+usage error (exit code 2; see SocketCAN below). `pcan`, `canfox` and `kvaser` need Windows
+drivers, and a COM port is not available on Linux: these give a usage
+error (exit code 2).
 
 `--data-dir` is the GUI data folder; with `--device name` the node-ID, EDS
 and bit rate come from that device of the library, and `pdo read` saves the
@@ -548,13 +561,84 @@ adapter ends with exit code 2, kind `usage`, and so does a channel text
 that is neither. Opening sends `C`, `V`, `S<n>` and `O` (`L` with
 `--listen-only`), never a CAN frame; a device that does not answer `V`
 ends with exit code 3, kind `adapter`. Not tested on hardware: please
-report results.
+report results. On Linux only `host:port` (TCP) is available; a COM port
+gives a usage error.
 
 ```
 canoxide-cli adapters --adapter slcan                        # the COM ports (none opened)
 canoxide-cli --adapter slcan --channel COM5 --bitrate 250k --listen-only monitor --duration 10
 canoxide-cli --adapter slcan --channel 192.168.1.10:2001 --node 5 sdo read 0x1008
 ```
+
+### SocketCAN (Linux; tested on one adapter only)
+
+`--adapter socketcan` uses a SocketCAN interface of the kernel: `can0`
+for a PEAK, Kvaser or other adapter with a Linux driver, or the virtual
+interface `vcan0`. `--channel` is the interface name; there is no default.
+Classic CAN only (11 and 29 bit, data and RTR); no CAN FD.
+
+This program never changes an interface and never asks for a password.
+Set the bit rate yourself (it needs root):
+
+```
+sudo ip link set can0 up type can bitrate 250000
+```
+
+(The GUI can do this step with the password dialog of the desktop; the
+CLI cannot.) Without `--bitrate` the CLI uses the interface as it is. A
+`--bitrate` that differs from the bit rate of a `can` interface is a usage
+error (exit code 2). The message names both bit rates and the command
+that sets the bit rate:
+
+```
+--bitrate <given>: can0 runs at <rate>; this program does not change an interface. Leave out --bitrate, or set the bit rate yourself: sudo ip link set can0 down && sudo ip link set can0 type can bitrate <bits/s> && sudo ip link set can0 up
+```
+
+With `vcan0` `--bitrate` has no effect: a virtual interface has no bit
+rate.
+
+A virtual interface for a test without hardware (gone after a reboot):
+
+```
+sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set up vcan0
+```
+
+```
+canoxide-cli --adapter socketcan adapters                     # the interfaces (none opened)
+canoxide-cli --adapter socketcan --channel can0 --listen-only monitor --duration 10
+canoxide-cli --adapter socketcan --channel vcan0 send 0x123 "01 02"
+```
+
+`adapters` with `--adapter socketcan` lists each interface with its
+kind, its bit rate and its listen-only mode (read with `ip`, no root;
+`null` when unknown, and for `vcan0`). Nothing is opened or changed.
+
+With `--listen-only` this program sends nothing, but it does not change
+the mode of the interface: the controller still acknowledges frames
+unless the interface itself is in listen-only mode. Set the mode
+yourself:
+
+```
+sudo ip link set can0 down && sudo ip link set can0 type can bitrate 250000 listen-only on && sudo ip link set can0 up
+```
+
+Other programs on the same PC (`candump`) see the frames that
+`canoxide-cli` sends.
+
+Tested on hardware with one adapter: a PEAK PCAN-USB (kernel driver
+`peak_usb`, interface `can0`) at 500 kbit/s on Ubuntu 26.04, with
+`canoxide-cli` and the bit rate set by hand: the receive of a live bus
+with no errors, and the send of single frames, acknowledged by the bus,
+with error counters 0. The read of the interface state is tested on this
+`can0` and on `vcan0`. Tested on `vcan0`: send, receive, time-out, listen
+only, an SDO upload from the built-in simulator, with `candump` /
+`cansend` as an independent check.
+
+Not tested: the `--bitrate` mismatch error on a real interface. Not
+tested on hardware: the error states and bus off, an interface that
+goes down while it is open, an SDO exchange with a real node over
+SocketCAN, any other adapter (Kvaser and others), other bit rates, and
+SLCAN over TCP on Linux with a real gateway. Please report results.
 
 ## Replay of a log file
 

@@ -26,3 +26,44 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Third-party notices are up to date
         run: python tools/make_notices.py --check
+
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        # The build needs no -dev package: winit, wgpu and glutin load their
+        # system libraries at run time (dlopen). mesa-vulkan-drivers gives
+        # the software Vulkan adapter (lavapipe) for the offscreen UI tests.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked --all-targets
+      - name: Test
+        run: cargo test --locked
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Third-party notices are up to date
+        run: |
+          python3 tools/make_notices.py --check
+          python3 tools/make_notices.py --platform linux --check
+      - name: Virtual CAN interface vcan0
+        run: |
+          if ! sudo modprobe vcan; then
+            echo "vcan module missing: installing linux-modules-extra-$(uname -r)"
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe vcan
+          fi
+          sudo ip link add dev vcan0 type vcan
+          sudo ip link set up vcan0
+          ip -details link show vcan0
+      - name: SocketCAN tests on vcan0
+        env:
+          CANOXIDE_VCAN: vcan0
+        run: cargo test --locked socketcan_vcan_ -- --ignored

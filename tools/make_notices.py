@@ -1,6 +1,7 @@
 """Write THIRD-PARTY-NOTICES.txt: the licences of the crates and fonts in the exes.
 
-    py -3 tools\\make_notices.py [--check] [--out PATH] [--metadata FILE]
+    py -3 tools\\make_notices.py [--platform windows|linux] [--check] [--out PATH]
+                                [--metadata FILE]
 
 Runs "cargo metadata --format-version 1 --locked --filter-platform
 x86_64-pc-windows-msvc" (no window), walks the resolve graph from the package
@@ -9,13 +10,20 @@ writes, for each crate, its name, version, licence expression, repository and
 the texts of the licence files in its package. Identical texts are printed
 once. A last section names the fonts and icons that the programs embed.
 
+With --platform linux the target is x86_64-unknown-linux-gnu and the default
+output is THIRD-PARTY-NOTICES-linux.txt (shipped in the Linux package as
+THIRD-PARTY-NOTICES.txt).
+
 The output is deterministic: LF line endings, crates sorted by name and
 version, no date, no absolute path.
 
 Options:
+  --platform P     windows (default) or linux: the cargo target, the program
+                   names in the text and the default output file
   --check          exit 1 when the file on disk differs from the generated text
-  --out PATH       write (or check) PATH instead of THIRD-PARTY-NOTICES.txt at
-                   the repository root
+  --out PATH       write (or check) PATH instead of THIRD-PARTY-NOTICES.txt
+                   (THIRD-PARTY-NOTICES-linux.txt for linux) at the repository
+                   root
   --metadata FILE  read the cargo metadata JSON from FILE (no cargo call)
 
 Exit code: 0 = written or up to date, 1 = --check found a difference,
@@ -34,6 +42,25 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUT = os.path.join(ROOT, "THIRD-PARTY-NOTICES.txt")
 ROOT_PACKAGE = "canoxide"
 TARGET = "x86_64-pc-windows-msvc"
+# Per platform: the cargo target, the default output, the program names of the
+# first sentence, where the font licence texts lie, and the command for a
+# file that is out of date.
+PLATFORMS = {
+    "windows": {
+        "target": TARGET,
+        "out": DEFAULT_OUT,
+        "programs": "CANoxide.exe and canoxide-cli.exe",
+        "folder": "install folder.",
+        "rerun": "py -3 tools\\make_notices.py",
+    },
+    "linux": {
+        "target": "x86_64-unknown-linux-gnu",
+        "out": os.path.join(ROOT, "THIRD-PARTY-NOTICES-linux.txt"),
+        "programs": "CANoxide and canoxide-cli",
+        "folder": "program folder.",
+        "rerun": "python3 tools/make_notices.py --platform linux",
+    },
+}
 LICENCE_PREFIXES = ("license", "licence", "copying", "notice", "unlicense")
 FONT_EXTS = (".ttf", ".otf")
 FONT_PACKAGES = ("egui", "epaint", "epaint_default_fonts")
@@ -63,9 +90,9 @@ def find_cargo():
     raise RuntimeError("cargo not found on PATH or in ~/.cargo/bin")
 
 
-def run_cargo_metadata(root=ROOT):
+def run_cargo_metadata(root=ROOT, target=TARGET):
     cmd = [find_cargo(), "metadata", "--format-version", "1", "--locked",
-           "--filter-platform", TARGET,
+           "--filter-platform", target,
            "--manifest-path", os.path.join(root, "Cargo.toml")]
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     p = subprocess.run(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -76,11 +103,11 @@ def run_cargo_metadata(root=ROOT):
     return json.loads(p.stdout.decode("utf-8"))
 
 
-def load_metadata(path=None):
+def load_metadata(path=None, target=TARGET):
     if path:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    return run_cargo_metadata()
+    return run_cargo_metadata(target=target)
 
 
 def root_package(meta):
@@ -267,7 +294,8 @@ def collect(meta):
     return root, crates, ordered, no_file
 
 
-def render(meta):
+def render(meta, platform="windows"):
+    plat = PLATFORMS[platform]
     root, crates, groups, no_file = collect(meta)
     by_name = {}
     for p in crates:
@@ -276,10 +304,10 @@ def render(meta):
     title = "THIRD-PARTY NOTICES FOR CANoxide %s" % root["version"]
     o += [title, "=" * len(title), ""]
     o += [
-        "CANoxide.exe and canoxide-cli.exe contain code from the Rust crates that",
+        plat["programs"] + " contain code from the Rust crates that",
         "this file lists, and embed the fonts and icons of section 4. These are the",
         "normal and build dependencies of the package canoxide for the target",
-        TARGET + " as Cargo.lock pins them (dev-dependencies, which only",
+        plat["target"] + " as Cargo.lock pins them (dev-dependencies, which only",
         "the tests use, are left out). The licence texts that the crate packages",
         "ship follow in section 2.",
         "",
@@ -328,7 +356,7 @@ def render(meta):
         "Inter (assets/fonts/Inter-Regular.ttf) and JetBrains Mono",
         "(assets/fonts/JetBrainsMono-Regular.ttf): SIL Open Font License 1.1. The",
         "texts are licenses/Inter-OFL.txt and licenses/JetBrainsMono-OFL.txt in the",
-        "install folder.",
+        plat["folder"],
         "",
     ]
     ph = by_name.get("egui-phosphor", [])
@@ -414,13 +442,18 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Write THIRD-PARTY-NOTICES.txt")
     ap.add_argument("--check", action="store_true",
                     help="exit 1 when the file on disk differs from the generated text")
-    ap.add_argument("--out", default=DEFAULT_OUT, help="output path")
+    ap.add_argument("--platform", choices=sorted(PLATFORMS), default="windows",
+                    help="cargo target and default output (default: windows)")
+    ap.add_argument("--out", help="output path (default: by --platform)")
     ap.add_argument("--metadata", help="cargo metadata JSON file (no cargo call)")
     ap.add_argument("--quiet", action="store_true", help="no summary on stdout")
     a = ap.parse_args(argv)
+    plat = PLATFORMS[a.platform]
+    if a.out is None:
+        a.out = plat["out"]
     try:
-        meta = load_metadata(a.metadata)
-        data = render(meta).encode("utf-8")
+        meta = load_metadata(a.metadata, plat["target"])
+        data = render(meta, a.platform).encode("utf-8")
     except (RuntimeError, OSError, ValueError, KeyError) as e:
         print("error: %s" % e, file=sys.stderr)
         return 2
@@ -431,8 +464,9 @@ def main(argv=None):
         except OSError:
             have = None
         if have != data:
-            print("%s is %s; run py -3 tools\\make_notices.py"
-                  % (os.path.basename(a.out), "missing" if have is None else "out of date"),
+            print("%s is %s; run %s"
+                  % (os.path.basename(a.out), "missing" if have is None else "out of date",
+                     plat["rerun"]),
                   file=sys.stderr)
             return 1
         if not a.quiet:

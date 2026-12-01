@@ -181,7 +181,35 @@ pub(crate) fn os_version() -> String {
     "Windows".to_string()
 }
 
-#[cfg(not(windows))]
+/// Linux: the distribution, the kernel and the session type, for example
+/// "Linux, Ubuntu 24.04 LTS, kernel 6.8.0, session wayland".
+#[cfg(target_os = "linux")]
+pub(crate) fn os_version() -> String {
+    let release = std::fs::read_to_string("/etc/os-release").ok();
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
+    let session = std::env::var("XDG_SESSION_TYPE").ok();
+    linux_os_text(release.as_deref(), kernel.as_deref(), session.as_deref())
+}
+
+/// The text of `os_version` from the content of `/etc/os-release`, the
+/// kernel release and `XDG_SESSION_TYPE`; a missing part is left out.
+#[cfg(target_os = "linux")]
+fn linux_os_text(os_release: Option<&str>, kernel: Option<&str>, session: Option<&str>) -> String {
+    let mut parts = vec!["Linux".to_string()];
+    let pretty = os_release.and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("PRETTY_NAME=")));
+    if let Some(p) = pretty.map(|p| p.trim().trim_matches('"')).filter(|p| !p.is_empty()) {
+        parts.push(p.to_string());
+    }
+    if let Some(k) = kernel.map(str::trim).filter(|k| !k.is_empty()) {
+        parts.push(format!("kernel {k}"));
+    }
+    if let Some(s) = session.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("session {s}"));
+    }
+    parts.join(", ")
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn os_version() -> String {
     std::env::consts::OS.to_string()
 }
@@ -263,6 +291,20 @@ mod tests {
 
     fn w32(cw: i32, ch: i32, dpi: u32) -> Win32 {
         Win32 { client: [cw, ch], dpi_window: dpi, dpi_system: 96, awareness_window: 2, awareness_thread: 2, per_monitor_v2: true, style: 0x14CF_0000, ex_style: 0x100, ..Win32::default() }
+    }
+
+    /// Linux: the OS line of the diagnostics from os-release, the kernel and
+    /// the session type; missing parts are left out.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_os_line() {
+        let rel = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\nID=ubuntu\n";
+        assert_eq!(linux_os_text(Some(rel), Some("6.8.0-31-generic\n"), Some("wayland")), "Linux, Ubuntu 24.04 LTS, kernel 6.8.0-31-generic, session wayland");
+        assert_eq!(linux_os_text(Some("PRETTY_NAME=Debian\n"), None, Some("x11")), "Linux, Debian, session x11");
+        assert_eq!(linux_os_text(None, None, None), "Linux");
+        assert_eq!(linux_os_text(Some("NAME=x\n"), Some(" "), Some("")), "Linux");
+        // The real call gives at least the system name.
+        assert!(os_version().starts_with("Linux"));
     }
 
     /// The Win32 queries run against the desktop window (it exists without
