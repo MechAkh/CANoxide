@@ -106,8 +106,8 @@ No hardware is needed.
 5. Look at the **Trace** tab. The simulated node sends heartbeat and PDOs,
    so the trace shows live frames.
 
-On Linux, build the programs from source until the first Linux release
-(see [Build](#build)), then start `CANoxide` and do steps 3 to 5.
+On Linux, download `CANoxide-x.y.z-linux-x86_64.tar.gz` from the same page,
+unpack it, then start `CANoxide` and do steps 3 to 5.
 
 ## Features
 
@@ -182,9 +182,6 @@ From the
 | `canoxide-cli.exe` | Windows 10/11, 64 bit | Portable command-line tool. |
 | `CANoxide-x.y.z-linux-x86_64.tar.gz` | Linux x86-64 | Since 0.7.0. Both programs (`CANoxide`, `canoxide-cli`), the licence, the third-party notices and the font licences. Unpack and run; no installer, no `.deb`, no AppImage, no Flatpak. |
 | `SHA256SUMS-linux.txt` | Linux x86-64 | Since 0.7.0. The SHA-256 checksum of the Linux file. |
-
-No Linux release file exists yet. Until then, build from source (see
-[Build](#build)).
 
 > [!NOTE]
 > The files are not code signed, so Windows SmartScreen may warn on the

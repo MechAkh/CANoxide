@@ -10,7 +10,7 @@ download files and their SHA-256 checksums.
 - **Linux x86-64:** the GUI (`CANoxide`) and the CLI (`canoxide-cli`) build
   and run on Linux, next to Windows. Developed and tested on Ubuntu 26.04
   (Wayland session); other distributions are not tested. No macOS port.
-  The release will have `CANoxide-<version>-linux-x86_64.tar.gz` with both
+  The release has `CANoxide-<version>-linux-x86_64.tar.gz` with both
   programs, the licence, the third-party notices and the font licences (no
   installer), and its checksum in `SHA256SUMS-linux.txt`. The
   update check is Windows only in this version.

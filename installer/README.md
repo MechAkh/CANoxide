@@ -81,16 +81,8 @@ lists all sums in the release notes and attaches the `tar.gz` and
 `ci.yml` has a job `test-linux` on `ubuntu-latest`: build, tests, clippy,
 the notices checks, then `vcan0` and the SocketCAN tests.
 
-Before the first Linux release: none of the Linux jobs has run on GitHub
-yet. The first run must prove:
-
-- the build on a clean runner;
-- the UI tests with lavapipe (the Mesa software Vulkan adapter);
-- `vcan` on the runner;
-- the glibc version of the result;
-- the path check;
-- the attestation;
-- the attachments of the draft release.
+The Linux jobs ran on GitHub for the first time with release 0.7.0, and
+all of them passed.
 
 Dry run: on GitHub, Actions, **Release**, **Run workflow**, choose a branch.
 It builds, tests and uploads the artifact; it never creates a release.
