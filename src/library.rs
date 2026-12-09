@@ -228,6 +228,12 @@ impl Library {
         self.eds_dir().join(name)
     }
 
+    /// The object notes file of an EDS file of the library
+    /// (`MyDevice.eds` -> `eds\MyDevice.notes.json`).
+    pub fn notes_path(&self, eds_name: &str) -> PathBuf {
+        self.eds_dir().join(crate::objnotes::notes_file_name(eds_name))
+    }
+
     pub fn save(&self) -> Result<(), LibError> {
         let f = DevicesFile { version: 1, devices: self.devices.clone() };
         let text = serde_json::to_string_pretty(&f).map_err(|e| LibError(e.to_string()))?;
@@ -281,13 +287,24 @@ impl Library {
     }
 
     /// Delete a file from `eds\` (the UI asks first). Devices that use it
-    /// lose their EDS assignment. Saves `devices.json` when it changed.
+    /// lose their EDS assignment. Saves `devices.json` when it changed. Its
+    /// object notes file goes too, unless another EDS or DCF file of the
+    /// library has the same stem (they share the notes file).
     pub fn remove_eds(&mut self, name: &str) -> Result<(), LibError> {
         if name.contains(['/', '\\']) || name.contains("..") {
             return Err(LibError("invalid file name".to_string()));
         }
         let p = self.eds_path(name);
         fs::remove_file(&p).map_err(|e| io_err("cannot delete", &p, e))?;
+        let notes = crate::objnotes::notes_file_name(name);
+        if !self.list_eds().iter().any(|n| crate::objnotes::notes_file_name(n) == notes) {
+            let np = self.notes_path(name);
+            if let Err(e) = fs::remove_file(&np) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(io_err("cannot delete", &np, e));
+                }
+            }
+        }
         let mut changed = false;
         for d in &mut self.devices {
             if d.eds_file.as_deref() == Some(name) {
@@ -411,5 +428,39 @@ pub fn safe_file_stem(name: &str) -> String {
         "_".to_string()
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_file_follows_the_eds() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("canoxide_lib_notes_{}_{nanos}", std::process::id()));
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let mut lib = Library::open(&root.join("data")).unwrap();
+        assert_eq!(lib.notes_path("Dev.eds"), lib.eds_dir().join("Dev.notes.json"));
+        // A notes file that is there before the EDS is kept when it comes.
+        let notes = lib.notes_path("Dev.eds");
+        fs::write(&notes, b"{\"version\": 1, \"objects\": {}}").unwrap();
+        for f in ["Dev.eds", "Dev.dcf"] {
+            fs::write(src.join(f), b"[1000]\nParameterName=Device type\n").unwrap();
+            lib.add_eds(&src.join(f)).unwrap();
+            assert!(notes.exists(), "{f} added: notes kept");
+        }
+        assert!(!lib.list_eds().iter().any(|n| n.ends_with(".json")), "the notes file is not an EDS");
+        // Dev.dcf still uses the notes file.
+        lib.remove_eds("Dev.eds").unwrap();
+        assert!(notes.exists(), "shared with Dev.dcf");
+        lib.remove_eds("Dev.dcf").unwrap();
+        assert!(!notes.exists(), "removed with the last EDS of the stem");
+        // Without a notes file the removal works as before.
+        fs::write(src.join("Other.eds"), b"[1000]\nParameterName=Device type\n").unwrap();
+        lib.add_eds(&src.join("Other.eds")).unwrap();
+        lib.remove_eds("Other.eds").unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 }

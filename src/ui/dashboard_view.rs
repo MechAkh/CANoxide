@@ -125,6 +125,8 @@ impl App {
     /// The Add signal picker (or a button of the Messages view) gave a
     /// signal for a new widget: open the widget dialog.
     pub(crate) fn dash_add_widget(&mut self, def: SignalDef) {
+        // A new PDO or SDO-poll signal takes the scaling of the object notes.
+        let def = self.with_note_defaults(def);
         self.dash.edit = Some(DashEdit { idx: None, w: Widget::new(def) });
     }
 

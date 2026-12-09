@@ -460,7 +460,7 @@ impl App {
                     }
                     // ---- Safety
                     sec(ui, 7);
-                    if row(ui, &search, "Confirm before SDO write", "", d.confirm_before_write != def.confirm_before_write, |ui| {
+                    if row(ui, &search, "Confirm before SDO write", "\"Do not ask again\" in the question turns this off; tick it here to ask again.", d.confirm_before_write != def.confirm_before_write, |ui| {
                         ui.checkbox(&mut d.confirm_before_write, "");
                     }) {
                         d.confirm_before_write = def.confirm_before_write;
@@ -514,6 +514,12 @@ impl App {
                             open_dir = true;
                         }
                     });
+                    let tip = "Off: a second start with this data folder shows the open window. On: it opens a second window (for a second adapter). Used at the next start; the switch --new-instance does this for one start.";
+                    if row(ui, &search, "Allow more than one window", tip, d.allow_multi_instance != def.allow_multi_instance, |ui| {
+                        ui.checkbox(&mut d.allow_multi_instance, "").on_hover_text(tip);
+                    }) {
+                        d.allow_multi_instance = def.allow_multi_instance;
+                    }
                     // The nav follows the scroll position.
                     let clip_top = ui.clip_rect().top();
                     if ui.input(|i| i.smooth_scroll_delta.y != 0.0 || (i.pointer.is_decidedly_dragging() && i.pointer.primary_down())) {

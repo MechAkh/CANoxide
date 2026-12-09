@@ -38,6 +38,10 @@ pub struct TxEntry {
     /// Periodic / on-rx entries send only while enabled (started).
     #[serde(default)]
     pub enabled: bool,
+    /// "On connect": a periodic / on-rx entry starts at each Connect (not
+    /// in listen-only mode, not in a log replay). Manual entries ignore it.
+    #[serde(default)]
+    pub auto_start: bool,
 }
 
 impl TxEntry {
@@ -50,7 +54,7 @@ impl TxEntry {
     }
 
     pub fn from_frame(key: u64, name: impl Into<String>, f: &CanFrame, trigger: Trigger) -> TxEntry {
-        TxEntry { key, name: name.into(), id: f.id, extended: f.extended, rtr: f.rtr, dlc: f.dlc, data: f.data, trigger, enabled: false }
+        TxEntry { key, name: name.into(), id: f.id, extended: f.extended, rtr: f.rtr, dlc: f.dlc, data: f.data, trigger, enabled: false, auto_start: false }
     }
 }
 
@@ -111,6 +115,16 @@ impl TxList {
             e.enabled = false;
         }
         self.due.clear();
+    }
+
+    /// Start every "On connect" entry with a periodic or on-rx trigger
+    /// (Connect); manual entries ignore the flag. The keys started.
+    pub fn start_auto(&mut self, now_ms: u64) -> Vec<u64> {
+        let keys: Vec<u64> = self.entries.iter().filter(|e| e.auto_start && e.trigger != Trigger::Manual).map(|e| e.key).collect();
+        for k in &keys {
+            self.start(*k, now_ms);
+        }
+        keys
     }
 
     pub fn any_running(&self) -> bool {
@@ -178,5 +192,52 @@ impl TxList {
         l.stop_all();
         let s = serde_json::to_vec_pretty(&l).map_err(|e| std::io::Error::other(e.to_string()))?;
         crate::library::write_atomic(path, &s).map_err(|e| std::io::Error::other(e.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(key: u64, trigger: Trigger, auto_start: bool) -> TxEntry {
+        TxEntry { auto_start, ..TxEntry::from_frame(key, format!("e{key}"), &CanFrame::new(0x200 + key as u32, &[1]), trigger) }
+    }
+
+    #[test]
+    fn start_auto_starts_only_flagged_periodic_and_on_rx_entries() {
+        let mut l = TxList::new(vec![
+            entry(1, Trigger::Periodic { period_ms: 100 }, true),
+            entry(2, Trigger::OnRx { cob_id: 0x181, extended: false }, true),
+            entry(3, Trigger::Manual, true),
+            entry(4, Trigger::Periodic { period_ms: 100 }, false),
+        ]);
+        assert_eq!(l.start_auto(0), vec![1, 2]);
+        let on: Vec<u64> = l.entries.iter().filter(|e| e.enabled).map(|e| e.key).collect();
+        assert_eq!(on, vec![1, 2]);
+        assert_eq!(l.due(0).len(), 1, "the periodic entry sends at once");
+        l.stop_all();
+        assert!(!l.any_running());
+        // The flag stays after a stop.
+        assert!(l.get(1).is_some_and(|e| e.auto_start));
+    }
+
+    #[test]
+    fn old_file_without_auto_start_loads_and_flag_is_saved() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("canoxide_txlist_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(TXLIST_FILE);
+        // A file of 0.7.0: no "auto_start".
+        let old = r#"{"entries": [{"key": 1, "name": "hb", "id": 1793, "rtr": false, "dlc": 1, "data": [5,0,0,0,0,0,0,0], "trigger": {"kind": "periodic", "period_ms": 500}, "enabled": true}]}"#;
+        std::fs::write(&p, old).unwrap();
+        let l = TxList::load(&p).unwrap();
+        assert_eq!(l.entries.len(), 1);
+        assert!(!l.entries[0].auto_start && !l.entries[0].enabled);
+        let mut l = l;
+        l.entries[0].auto_start = true;
+        l.save(&p).unwrap();
+        let back = TxList::load(&p).unwrap();
+        assert!(back.entries[0].auto_start && !back.entries[0].enabled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

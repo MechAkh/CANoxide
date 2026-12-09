@@ -1,6 +1,7 @@
 //! Network view: NMT (one node / all nodes), SYNC, the network overview
 //! (state, last seen, identity, last EMCY of every node), Refresh node
-//! info, heartbeat of all nodes and the node scan.
+//! info, heartbeat of all nodes, the master heartbeat, the automatic NMT
+//! Start ("Auto start") and the node scan.
 
 use super::{theme, App, Dialog, TaskOwner};
 use crate::bus::BusCommand;
@@ -28,6 +29,13 @@ pub(crate) struct NetView {
     pub(crate) param_note: Option<(String, bool)>,
     /// Tag of a running store / restore / query task.
     pub(crate) param_task: Option<u64>,
+    /// The text of the "Auto start nodes" field while it is edited.
+    auto_text: String,
+    /// The error of that text (not a node list).
+    auto_error: Option<String>,
+    /// The node list that the text shows (a change from elsewhere, the
+    /// node table, replaces the text).
+    auto_seen: Vec<u8>,
 }
 
 impl Default for NetView {
@@ -43,9 +51,15 @@ impl Default for NetView {
             param_caps: None,
             param_note: None,
             param_task: None,
+            auto_text: String::new(),
+            auto_error: None,
+            auto_seen: Vec::new(),
         }
     }
 }
+
+/// The hover text of the "Auto start" column of the node table.
+const AUTO_START_HINT: &str = "Auto start: send NMT Start to this node after its boot-up or pre-operational heartbeat";
 
 /// The note after a successful restore of the defaults.
 pub(crate) const RESTORE_NOTE: &str = "The defaults are active after a reset node or a power cycle.";
@@ -285,6 +299,8 @@ impl App {
                     }
                 }
             });
+            self.master_hb_row(ui);
+            self.auto_start_row(ui);
             // The table scrolls sideways in a narrow view.
             egui::ScrollArea::horizontal().id_salt("nodes_h").show(ui, |ui| self.node_table(ui));
 
@@ -292,6 +308,106 @@ impl App {
             ui.label(egui::RichText::new("Scan nodes").strong());
             self.scan_section(ui);
         });
+    }
+
+    /// "Master heartbeat": produce the heartbeat of a master node-ID while
+    /// connected. Disabled in listen-only mode and in a log replay.
+    fn master_hb_row(&mut self, ui: &mut egui::Ui) {
+        let blocked = self.listen_only_active;
+        let hint = self.send_hint();
+        let mut on = self.master_hb_running();
+        let (mut toggled, mut changed, mut commit) = (false, false, false);
+        theme::toolbar(ui, |ui| {
+            if blocked {
+                ui.disable();
+            }
+            let tip = |r: egui::Response, t: &str| if blocked { r.on_disabled_hover_text(hint) } else { r.on_hover_text(t) };
+            ui.label("Master heartbeat");
+            let r = ui.checkbox(&mut on, "Produce");
+            toggled = tip(r, "Send the heartbeat of this node-ID while connected (not in listen-only mode)").changed();
+            ui.label("Node-ID");
+            let r = tip(ui.add(egui::DragValue::new(&mut self.settings.master_hb_node).range(1..=127)), "COB-ID 0x700 + node-ID; no device may use this node-ID");
+            changed |= r.changed();
+            commit |= (r.changed() && !r.dragged()) || r.drag_stopped();
+            ui.label("Period");
+            let r = tip(ui.add(egui::DragValue::new(&mut self.settings.master_hb_period_ms).range(10..=60000).suffix(" ms")), "Time between two heartbeat frames");
+            changed |= r.changed();
+            commit |= (r.changed() && !r.dragged()) || r.drag_stopped();
+            ui.label("State");
+            let cur = self.settings.master_hb_state;
+            let r = theme::toolbar_combo(ui, "master_hb_state", None, &crate::autotx::state_label(cur), None, |ui| {
+                let mut c = false;
+                for (b, l) in crate::autotx::MASTER_HB_STATES {
+                    c |= ui.selectable_value(&mut self.settings.master_hb_state, b, format!("{l} (0x{b:02X})")).changed();
+                }
+                c
+            });
+            if r.inner == Some(true) {
+                changed = true;
+                commit = true;
+            }
+            tip(r.response, "The state byte that the heartbeat reports");
+        });
+        if toggled {
+            self.settings.master_hb_enabled = on;
+            self.master_hb_conflict = false;
+            changed = true;
+            commit = true;
+            let t = if on { format!("Master heartbeat on: 0x{:03X} every {} ms", 0x700 + self.settings.master_hb_node as u32, self.settings.master_hb_period_ms) } else { "Master heartbeat off".to_string() };
+            self.set_status(t, false);
+        }
+        if changed {
+            self.mark_settings();
+        }
+        if commit {
+            self.send_auto_tx();
+        }
+    }
+
+    /// "Auto start nodes": the node list of the automatic NMT Start, also
+    /// for nodes that are not seen yet (the node table has a box per node).
+    fn auto_start_row(&mut self, ui: &mut egui::Ui) {
+        let p = theme::pal(ui);
+        let id = egui::Id::new("auto_start_nodes");
+        if !ui.memory(|m| m.has_focus(id)) || self.net.auto_seen != self.settings.auto_start_nodes {
+            self.net.auto_text = crate::autotx::nodes_text(&self.settings.auto_start_nodes);
+            self.net.auto_error = None;
+        }
+        let mut apply = None;
+        theme::toolbar(ui, |ui| {
+            ui.label("Auto start nodes");
+            let r = ui
+                .add(egui::TextEdit::singleline(&mut self.net.auto_text).id(id).desired_width(120.0).hint_text("16, 20"))
+                .on_hover_text("Send NMT Start to these nodes after their boot-up or pre-operational heartbeat, while connected. Node-IDs 1..127, separated by commas.");
+            if r.changed() {
+                match crate::autotx::parse_nodes(&self.net.auto_text) {
+                    Ok(v) => {
+                        self.net.auto_error = None;
+                        apply = Some(v);
+                    }
+                    Err(e) => self.net.auto_error = Some(e),
+                }
+            }
+            if let Some(e) = &self.net.auto_error {
+                ui.colored_label(p.error, e.as_str());
+            }
+        });
+        if let Some(v) = apply {
+            self.set_auto_start(v);
+        }
+        self.net.auto_seen = self.settings.auto_start_nodes.clone();
+    }
+
+    /// Use this node list for the automatic Start (saved, sent to the worker).
+    fn set_auto_start(&mut self, mut v: Vec<u8>) {
+        v.retain(|n| (1..=127).contains(n));
+        v.sort_unstable();
+        v.dedup();
+        if v != self.settings.auto_start_nodes {
+            self.settings.auto_start_nodes = v;
+            self.mark_settings();
+            self.send_auto_tx();
+        }
     }
 
     fn node_table(&mut self, ui: &mut egui::Ui) {
@@ -315,6 +431,10 @@ impl App {
         };
         let row_h = self.settings.row_density.row_height();
         let outlined = self.settings.reduce_colour;
+        let auto = self.settings.auto_start_nodes.clone();
+        // Nodes whose heartbeat stopped: (node, time of the last heartbeat).
+        let lost: Vec<(u8, u64)> = infos.iter().filter_map(|n| self.watch.lost_since(n.node).map(|t| (n.node, t))).collect();
+        let mut toggle: Option<(u8, bool)> = None;
         TableBuilder::new(ui)
             .id_salt("nodes")
             .striped(self.settings.zebra)
@@ -322,6 +442,7 @@ impl App {
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::initial(44.0))
             .column(Column::initial(150.0))
+            .column(Column::initial(76.0))
             .column(Column::initial(80.0))
             .column(Column::initial(110.0))
             .column(Column::initial(60.0))
@@ -330,7 +451,7 @@ impl App {
             .column(Column::remainder().clip(true))
             .vscroll(false)
             .header(row_h, |mut h| {
-                for t in ["Node", "State", "Last seen", "Device type", "Err reg", "Identity (vendor / product / rev / serial)", "Name", "Last EMCY"] {
+                for t in ["Node", "State", "Auto start", "Last seen", "Device type", "Err reg", "Identity (vendor / product / rev / serial)", "Name", "Last EMCY"] {
                     h.col(|ui| {
                         ui.strong(t);
                     });
@@ -344,8 +465,21 @@ impl App {
                         });
                         row.col(|ui| {
                             let label = n.state.clone().unwrap_or_else(|| "unknown".to_string());
-                            let (fg, bg, icon) = theme::state_colours(p, &label);
-                            theme::pill(ui, format!("{icon} {label}"), fg, bg, outlined);
+                            if let Some(&(_, last)) = lost.iter().find(|l| l.0 == n.node) {
+                                // No heartbeat for 3 periods (at least 2 s).
+                                let age = crate::dashboard::age_text(now.saturating_sub(last) as f64 / 1e6);
+                                theme::pill(ui, format!("{} Lost ({age})", egui_phosphor::regular::X_CIRCLE), p.warning, p.warning_tint, outlined)
+                                    .on_hover_text(format!("No heartbeat for {age}. The last state was {label}."));
+                            } else {
+                                let (fg, bg, icon) = theme::state_colours(p, &label);
+                                theme::pill(ui, format!("{icon} {label}"), fg, bg, outlined);
+                            }
+                        });
+                        row.col(|ui| {
+                            let mut on = auto.contains(&n.node);
+                            if ui.checkbox(&mut on, "").on_hover_text(AUTO_START_HINT).changed() {
+                                toggle = Some((n.node, on));
+                            }
                         });
                         row.col(|ui| {
                             let t = n.last_seen_us.map(|t| format!("{:.1} s ago", now.saturating_sub(t) as f64 / 1e6)).unwrap_or_default();
@@ -382,6 +516,15 @@ impl App {
                     });
                 }
             });
+        if let Some((node, on)) = toggle {
+            let mut v = self.settings.auto_start_nodes.clone();
+            if on {
+                v.push(node);
+            } else {
+                v.retain(|n| *n != node);
+            }
+            self.set_auto_start(v);
+        }
     }
 
     /// The progress of a running node scan (done, total).

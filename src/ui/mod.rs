@@ -69,6 +69,21 @@ pub(crate) const MIN_WINDOW: [f32; 2] = [1024.0, 640.0];
 /// Start the GUI. Blocks until the window closes.
 pub fn run() -> eframe::Result {
     let boot = Boot::load();
+    // One window per data folder (single.rs): a second start brings the
+    // first window to the front and exits, unless the setting or the
+    // switch --new-instance allows more windows. The guard lives until the
+    // window closes.
+    let switch = crate::single::has_new_instance_switch(std::env::args_os().skip(1));
+    let _instance = match &boot.data_dir {
+        Some(dir) if crate::single::check_needed(boot.settings.allow_multi_instance, switch) => match crate::single::acquire(dir) {
+            Some(crate::single::Instance::Second) => {
+                crate::single::show_first();
+                return Ok(());
+            }
+            other => other,
+        },
+        _ => None,
+    };
     let size = [boot.settings.window_width.max(MIN_WINDOW[0]), boot.settings.window_height.max(MIN_WINDOW[1])];
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("CANoxide {}", crate::VERSION))
@@ -181,6 +196,11 @@ pub(crate) struct Confirm {
     text: String,
     ok: String,
     danger: bool,
+    /// The question of an SDO write: it shows "Do not ask again" (never a
+    /// danger question).
+    offer_skip: bool,
+    /// "Do not ask again" is ticked.
+    skip: bool,
     action: Box<dyn FnOnce(&mut App)>,
 }
 
@@ -236,6 +256,8 @@ pub(crate) struct App {
     sc_rate_touched: bool,
     /// Parsed EDS files by file name in `eds\`.
     eds_cache: HashMap<String, Result<Arc<ObjectDictionary>, String>>,
+    /// The object notes of each EDS file of `eds\`, by its file name.
+    notes_cache: HashMap<String, od::NotesEntry>,
     selected_eds: Option<String>,
     /// Node ID used when no device is active.
     free_node: u8,
@@ -296,6 +318,16 @@ pub(crate) struct App {
     next_tag: u64,
     /// The update notice (update_notice.rs).
     upd: update_notice::UpdateState,
+    /// The master heartbeat stopped because a device uses its node-ID: it
+    /// is off in the running state (the saved setting is kept) until the
+    /// user turns it on again.
+    master_hb_conflict: bool,
+    /// The event log (cleared with the trace; `events.rs`).
+    pub(crate) events: crate::events::EventLog,
+    /// The heartbeat consumer: node states, lost and back.
+    pub(crate) watch: crate::events::NodeWatch,
+    /// The node warnings that the user has not acknowledged (oldest first).
+    pub(crate) node_warn: Vec<String>,
 }
 
 impl App {
@@ -330,6 +362,7 @@ impl App {
             #[cfg(target_os = "linux")]
             sc_rate_touched: false,
             eds_cache: HashMap::new(),
+            notes_cache: HashMap::new(),
             selected_eds: None,
             free_node: 1,
             decode_ctx: DecodeContext::default(),
@@ -368,6 +401,10 @@ impl App {
             dialog: None,
             next_tag: 1,
             upd: update_notice::UpdateState::new(boot.update_fetch),
+            master_hb_conflict: false,
+            events: crate::events::EventLog::default(),
+            watch: crate::events::NodeWatch::default(),
+            node_warn: Vec::new(),
         };
         if !boot.notes.is_empty() {
             app.set_status(boot.notes.join("; "), true);
@@ -619,15 +656,18 @@ impl App {
         }
         self.j1939_on = j1939;
         self.decode_ctx.set_j1939(j1939);
+        self.refresh_notes();
         self.bus.send(BusCommand::SetDecodeNodes(map));
         self.bus.send(BusCommand::SetJ1939(j1939));
     }
 
-    pub(crate) fn send_sdo(&mut self, node: u8, req: SdoRequest, pending: od::Pending) {
+    /// Send an SDO request; returns its tag.
+    pub(crate) fn send_sdo(&mut self, node: u8, req: SdoRequest, pending: od::Pending) -> u64 {
         let tag = self.tag();
         self.od.pending.insert(tag, pending);
         let opts = crate::canopen::sdo::StartOptions::mode(self.settings.sdo_transfer_mode);
         self.bus.send(BusCommand::SdoOpts { tag, node, req, opts });
+        tag
     }
 
     /// Start a task and remember who gets its result.
@@ -641,10 +681,35 @@ impl App {
     /// Run `action` now, or after a question when `ask` is true.
     pub(crate) fn confirm_then(&mut self, ask: bool, title: &str, text: String, ok: &str, danger: bool, action: impl FnOnce(&mut App) + 'static) {
         if ask {
-            self.confirm = Some(Confirm { title: title.to_string(), text, ok: ok.to_string(), danger, action: Box::new(action) });
+            self.confirm = Some(Confirm { title: title.to_string(), text, ok: ok.to_string(), danger, offer_skip: false, skip: false, action: Box::new(action) });
         } else {
             action(self);
         }
+    }
+
+    /// The question of an SDO write (Settings > Safety > Confirm before SDO
+    /// write), with "Do not ask again": ticked and confirmed, it turns that
+    /// setting off and saves it.
+    pub(crate) fn confirm_sdo_write(&mut self, text: String, action: impl FnOnce(&mut App) + 'static) {
+        if self.settings.confirm_before_write {
+            self.confirm = Some(Confirm { title: "Write object".to_string(), text, ok: "Write".to_string(), danger: false, offer_skip: true, skip: false, action: Box::new(action) });
+        } else {
+            action(self);
+        }
+    }
+
+    /// The master heartbeat of the running state: the setting, unless a
+    /// device with its node-ID stopped it.
+    pub(crate) fn master_hb_running(&self) -> bool {
+        self.settings.master_hb_enabled && !self.master_hb_conflict
+    }
+
+    /// Hand the master heartbeat and the automatic Start nodes to the bus
+    /// worker (they send only while connected and allowed to send).
+    pub(crate) fn send_auto_tx(&self) {
+        let hb = self.settings.master_heartbeat().filter(|_| self.master_hb_running());
+        self.bus.send(BusCommand::SetMasterHeartbeat(hb));
+        self.bus.send(BusCommand::SetAutoStart(self.settings.auto_start_nodes.clone()));
     }
 
     fn connect(&mut self) {
@@ -699,6 +764,7 @@ impl App {
         self.bus.send(BusCommand::SetSdoTimeout(self.settings.sdo_timeout_ms));
         self.bus.send(BusCommand::SetSdoBlockSize(self.settings.sdo_block_size));
         self.bus.send(BusCommand::SetLssTimeout(self.settings.lss_timeout_ms));
+        self.send_auto_tx();
         self.bus.send(BusCommand::Connect { adapter, channel, bitrate, listen_only: self.settings.listen_only });
         self.set_status("Connecting...", false);
     }
@@ -805,7 +871,8 @@ impl App {
                         match result {
                             Ok(v) => {
                                 self.channel_note = match kind {
-                                    AdapterKind::Peak | AdapterKind::Kvaser if v.is_empty() => Some("no available channel".to_string()),
+                                    AdapterKind::Peak => pcan::list_note(&v),
+                                    AdapterKind::Kvaser if v.is_empty() => Some("no available channel".to_string()),
                                     AdapterKind::SlcanSerial if v.is_empty() => Some("no COM port found".to_string()),
                                     #[cfg(target_os = "linux")]
                                     AdapterKind::SocketCan if v.is_empty() => Some("no CAN interface found".to_string()),
@@ -827,7 +894,10 @@ impl App {
                     self.replay_drag = None;
                     if replay {
                         self.trace.clear();
+                        self.events.clear();
                     }
+                    self.watch.clear();
+                    self.node_warn.clear();
                     self.set_status(format!("Connected: {text}"), false);
                     self.connect_text = text;
                     self.j1939_tp.reset();
@@ -835,6 +905,7 @@ impl App {
                     self.graph.on_connected(&self.bus);
                     self.msgs.reset();
                     self.msgv.on_reset();
+                    self.od.on_msgs_reset();
                 }
                 BusEvent::Disconnected => {
                     self.connected = false;
@@ -845,6 +916,7 @@ impl App {
                     self.net.scanning = false;
                     self.graph.polling = false;
                     self.drv.on_disconnected();
+                    self.node_warn.clear();
                     self.set_status("Disconnected", false);
                 }
                 BusEvent::Error(s) => self.set_status(s, true),
@@ -862,6 +934,7 @@ impl App {
                         self.j1939_tp.annotate(&f, &self.decode_ctx, &mut d);
                         self.msgs.on_frame(&f, &d);
                         self.an.sparks.on_frame(&f);
+                        self.watch_frame(&f);
                         self.trace.push(f, d);
                     }
                     self.msgv.on_frames(self.msgs.latest_us());
@@ -873,6 +946,11 @@ impl App {
                 }
                 BusEvent::ScanFinished { cancelled, found } => {
                     self.net.scanning = false;
+                    // The Messages rows of the scan requests to silent nodes
+                    // go (only rows with nothing but the scan's own frame;
+                    // the trace keeps every frame).
+                    let answered: std::collections::HashSet<u8> = self.net.scan_results.iter().map(|(n, _)| *n).collect();
+                    self.msgs.remove_scan_rows(self.settings.scan_first..=self.settings.scan_last, |n| answered.contains(&n));
                     let what = if cancelled { "Scan cancelled" } else { "Scan finished" };
                     self.set_status(format!("{what}: {found} node(s) answered"), false);
                 }
@@ -895,20 +973,88 @@ impl App {
                     self.set_status(format!("{}: {bad} bad line(s){first}", path.display()), true);
                     self.replay_bad = Some(replay_bar::BadLines { path, frames, bad, errors });
                 }
+                BusEvent::MasterHeartbeatConflict { .. } => {
+                    // The worker stopped it; the error text follows.
+                    self.master_hb_conflict = true;
+                }
+                BusEvent::Logged(e) => self.log_event(e),
                 BusEvent::ReplaySnapshot { msgs, tail } => {
                     self.trace.clear();
                     self.j1939_tp.reset();
                     self.an.sparks.clear();
+                    // The event log goes with the trace; the watch learns
+                    // the node states of the tail without events.
+                    self.events.clear();
+                    self.watch.clear();
+                    self.node_warn.clear();
                     for (f, d) in tail {
                         self.an.sparks.on_frame(&f);
+                        if let Some((n, st)) = crate::events::heartbeat_of(&f) {
+                            self.watch.on_heartbeat(n, st, f.timestamp_us);
+                        }
                         self.trace.push(f, d);
                     }
                     self.msgs = *msgs;
                     self.msgv.on_reset();
+                    self.od.on_msgs_reset();
                     self.msgv.on_frames(self.msgs.latest_us());
                 }
             }
         }
+    }
+
+    /// A frame for the event log: heartbeats go to the node watch, EMCYs
+    /// are logged (the frame time is the bus time).
+    fn watch_frame(&mut self, f: &crate::can::CanFrame) {
+        if let Some((n, st)) = crate::events::heartbeat_of(f) {
+            for e in self.watch.on_heartbeat(n, st, f.timestamp_us) {
+                self.log_event(e);
+            }
+        } else if let Some(e) = crate::events::emcy_event(f) {
+            self.log_event(e);
+        }
+    }
+
+    /// Add an event to the log; a node warning also goes to the status bar.
+    pub(crate) fn log_event(&mut self, e: crate::events::Event) {
+        if let Some(w) = e.warning() {
+            self.node_warn.push(w);
+        }
+        self.events.push(e);
+    }
+
+    /// Bus time runs: connected, and not a paused replay. Otherwise nothing
+    /// is stale and no node is lost.
+    pub(crate) fn clock_runs(&self) -> bool {
+        self.connected && self.bus.shared.lock().map(|s| s.replay.as_ref().is_none_or(|r| r.playing && r.seeking.is_none())).unwrap_or(false)
+    }
+
+    /// The node watch at the bus time: heartbeats that stopped.
+    fn watch_tick(&mut self) {
+        if !self.clock_runs() {
+            return;
+        }
+        let now = self.bus.shared.lock().map(|s| s.now_us).unwrap_or(0);
+        for e in self.watch.tick(now) {
+            self.log_event(e);
+        }
+    }
+
+    /// The status bar item of the node warnings: (text, short text, hover
+    /// text); `None`: no warning.
+    pub(crate) fn node_warn_texts(&self) -> Option<(String, String, String)> {
+        let newest = self.node_warn.last()?;
+        let n = self.node_warn.len();
+        let more = if n > 1 { format!(" +{}", n - 1) } else { String::new() };
+        let mut hover: Vec<&str> = self.node_warn.iter().rev().map(|s| s.as_str()).collect();
+        hover.truncate(20);
+        let mut hover = hover.join("\n");
+        if n > 20 {
+            hover.push_str(&format!("\n... and {} more", n - 20));
+        }
+        hover.push_str("\nClick: acknowledge all.");
+        let who = newest.split(':').next().unwrap_or(newest);
+        Some((format!("{} {newest}{more}", icon::WARNING), format!("{} {who}{more}", icon::WARNING), hover))
     }
 
     fn on_task_done(&mut self, tag: u64, result: TaskResult) {
@@ -945,6 +1091,7 @@ impl App {
         }
         for n in &added {
             self.eds_cache.remove(n);
+            self.notes_cache.remove(n);
         }
         if let Some(last) = added.last() {
             self.selected_eds = Some(last.clone());
@@ -1243,7 +1390,8 @@ impl App {
                             ui.label("No available channel reported");
                         }
                         for c in &self.channels {
-                            ui.selectable_value(&mut self.settings.channel, c.handle, format!("{} (available)", c.name));
+                            let text = if c.available { format!("{} (available)", c.name) } else { c.name.clone() };
+                            ui.selectable_value(&mut self.settings.channel, c.handle, text);
                         }
                         ui.separator();
                         ui.label("Manual choice");
@@ -1532,6 +1680,48 @@ impl App {
         }
     }
 
+    /// The status bar item of the automatic transmit while anything sends
+    /// by itself: (text, short text, hover text); `None`: nothing active.
+    /// Parts that are not active are left out.
+    pub(crate) fn auto_tx_texts(&self) -> Option<(String, String, String)> {
+        let (st, tx) = {
+            let s = self.bus.shared.lock().unwrap_or_else(|p| p.into_inner());
+            let tx: Vec<crate::txlist::TxEntry> = s.txlist.iter().filter(|e| e.enabled && e.trigger != crate::txlist::Trigger::Manual).cloned().collect();
+            (s.auto_tx.clone(), tx)
+        };
+        let mut parts = Vec::new();
+        let mut hover = Vec::new();
+        if let Some(hb) = st.heartbeat {
+            parts.push(format!("heartbeat 0x{:03X}", hb.cob_id()));
+            hover.push(format!("Master heartbeat: 0x{:03X}, every {} ms, {} (0x{:02X})", hb.cob_id(), hb.period_ms, crate::autotx::state_label(hb.state), hb.state));
+        }
+        let periodic = tx.iter().filter(|e| matches!(e.trigger, crate::txlist::Trigger::Periodic { .. })).count();
+        let on_rx = tx.len() - periodic;
+        if periodic > 0 {
+            parts.push(format!("{periodic} periodic"));
+        }
+        if on_rx > 0 {
+            parts.push(format!("{on_rx} on receive"));
+        }
+        for e in &tx {
+            let t = match e.trigger {
+                crate::txlist::Trigger::Periodic { period_ms } => format!("every {period_ms} ms"),
+                crate::txlist::Trigger::OnRx { cob_id, extended } => format!("on receive of {}", crate::can::CanId::new(cob_id, extended)),
+                crate::txlist::Trigger::Manual => String::new(),
+            };
+            hover.push(format!("Transmit list: {} ({}, {t})", e.name, crate::can::CanId::new(e.id, e.extended)));
+        }
+        if !st.auto_start.is_empty() {
+            let nodes = crate::autotx::nodes_text(&st.auto_start);
+            parts.push(format!("auto start {nodes}"));
+            hover.push(format!("Auto start: NMT Start after boot-up or pre-operational of node(s) {nodes}"));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        Some((format!("Auto TX: {}", parts.join(" · ")), format!("Auto TX ({})", parts.len()), hover.join("\n")))
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let p = theme::pal(ui);
         #[cfg(test)]
@@ -1566,6 +1756,9 @@ impl App {
             "Not connected. Nothing is sent until you press a button.".to_string()
         };
         let (glyph, c) = if self.status_error { (icon::WARNING_CIRCLE, p.error) } else { (icon::CHECK_CIRCLE, p.text_primary) };
+        let auto_tx = if self.connected { self.auto_tx_texts() } else { None };
+        let node_warn = self.node_warn_texts();
+        let mut ack = false;
         // The right items first, at the right end; the summary and the
         // status message are cut (full text on hover) to the rest.
         let r = ui.horizontal(|ui| {
@@ -1594,6 +1787,26 @@ impl App {
                     ui.label(egui::RichText::new(t).small());
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    // Node warnings: first, in the warning colour, cut like
+                    // the summary (the short form when the room is small);
+                    // a click acknowledges all.
+                    if let Some((full, short, hover)) = &node_warn {
+                        let room = ui.available_width();
+                        let text = if theme::text_width(ui, full, egui::TextStyle::Small) <= room * 0.2 { full } else { short };
+                        if ui.add(egui::Label::new(egui::RichText::new(text).small().color(p.warning)).truncate().sense(egui::Sense::click())).on_hover_text(hover).clicked() {
+                            ack = true;
+                        }
+                        ui.separator();
+                    }
+                    // Automatic transmit: next, in the warning colour. It
+                    // is cut (full text on hover) like the summary; when
+                    // the room is small, the short form is shown.
+                    if let Some((full, short, hover)) = &auto_tx {
+                        let room = ui.available_width();
+                        let text = if theme::text_width(ui, full, egui::TextStyle::Small) <= room * 0.5 { full } else { short };
+                        ui.add(egui::Label::new(egui::RichText::new(text).small().color(p.warning)).truncate()).on_hover_text(hover);
+                        ui.separator();
+                    }
                     ui.add(egui::Label::new(egui::RichText::new(summary).small().color(p.text_secondary)).truncate());
                     ui.separator();
                     ui.label(egui::RichText::new(glyph).small().color(c));
@@ -1601,6 +1814,9 @@ impl App {
                 });
             });
         });
+        if ack {
+            self.node_warn.clear();
+        }
         #[cfg(test)]
         theme::toolbar_rects::push_bar(ui.ctx(), panel, r.response.rect);
         #[cfg(not(test))]
@@ -1608,7 +1824,7 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(c) = self.confirm.take() {
+        if let Some(mut c) = self.confirm.take() {
             let p = if self.is_dark() { &theme::DARK } else { &theme::LIGHT };
             let mut keep = true;
             let mut yes = false;
@@ -1616,6 +1832,9 @@ impl App {
                 ui.set_max_width(420.0);
                 ui.heading(&c.title);
                 ui.add(egui::Label::new(&c.text).wrap());
+                if c.offer_skip && !c.danger {
+                    ui.checkbox(&mut c.skip, "Do not ask again").on_hover_text("Write without this question from now on. To ask again: Settings > Safety > Confirm before SDO write.");
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let fill = if c.danger { p.danger_fill } else { p.accent_fill };
@@ -1628,6 +1847,10 @@ impl App {
                 });
             });
             if yes {
+                if c.offer_skip && !c.danger && c.skip {
+                    self.settings.confirm_before_write = false;
+                    self.save_settings();
+                }
                 (c.action)(self);
             } else if keep {
                 self.confirm = Some(c);
@@ -1744,6 +1967,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.apply_style(ctx);
         self.poll_bus();
+        self.watch_tick();
         self.poll_update();
         self.drive_tick();
         self.shortcuts(ctx);

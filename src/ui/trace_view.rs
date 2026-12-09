@@ -321,8 +321,10 @@ impl App {
             let modes: Vec<(DisplayMode, &str)> = DisplayMode::ALL.iter().map(|m| (*m, m.label())).collect();
             combo(ui, ("trace_data", n), "Data format", "Data column format", &mut tv.mode, &modes, 70.0);
             ui.separator();
-            if theme::icon_button(ui, true, icon::TRASH, "Clear", "Clear the buffer of every trace tab").clicked() {
+            if theme::icon_button(ui, true, icon::TRASH, "Clear", "Clear the buffer of every trace tab and the event log (the Graph markers)").clicked() {
                 self.trace.clear();
+                // The event log goes with the trace.
+                self.events.clear();
                 tv.paused_at = self.trace.total();
             }
             if theme::icon_button(ui, true, icon::FLOPPY_DISK, "Save trace...", "Save the rows of this tab as CSV, PEAK .trc (version 1.1) or Vector .asc").clicked() {

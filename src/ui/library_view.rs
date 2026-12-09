@@ -237,6 +237,7 @@ impl App {
                         match lib.remove_eds(&name) {
                             Ok(()) => {
                                 self.eds_cache.remove(&name);
+                                self.notes_cache.remove(&name);
                                 self.selected_eds = None;
                                 self.set_status(format!("Removed {name}"), false);
                             }

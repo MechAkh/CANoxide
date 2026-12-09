@@ -249,6 +249,12 @@ pub fn is_stale(t_s: f64, now_s: f64, period_s: Option<f64>) -> bool {
     now_s - t_s > stale_limit_s(period_s)
 }
 
+/// The Messages rows and the Graph signals: the same rule, but only with a
+/// measured period (a single frame or point is never stale).
+pub fn is_stale_periodic(t_s: f64, now_s: f64, period_s: Option<f64>) -> bool {
+    period_s.is_some() && is_stale(t_s, now_s, period_s)
+}
+
 /// "3.4 s" / "2 min 5 s" for the age of a value.
 pub fn age_text(age_s: f64) -> String {
     let a = age_s.max(0.0);
@@ -417,6 +423,19 @@ mod tests {
         assert!(is_stale(10.0, 15.1, Some(1.0)));
         assert_eq!(age_text(3.44), "3.4 s");
         assert_eq!(age_text(125.0), "2 min 5 s");
+    }
+
+    #[test]
+    fn stale_rule_of_rows_and_signals() {
+        // The same limit as the dashboard (5 periods, at least 2 s) ...
+        assert!(!is_stale_periodic(10.0, 11.9, Some(0.2)));
+        assert!(is_stale_periodic(10.0, 12.1, Some(0.2)));
+        assert!(!is_stale_periodic(10.0, 14.9, Some(1.0)));
+        assert!(is_stale_periodic(10.0, 15.1, Some(1.0)));
+        // ... a 17 h old TPDO with 100 ms period is stale ...
+        assert!(is_stale_periodic(0.0, 17.0 * 3600.0, Some(0.1)));
+        // ... but without a period (one frame) never.
+        assert!(!is_stale_periodic(0.0, 1e9, None));
     }
 
     #[test]

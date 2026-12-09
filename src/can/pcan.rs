@@ -106,6 +106,40 @@ pub fn channel_name(h: TPCANHandle) -> String {
     }
 }
 
+/// The text after the name of a channel that another program holds.
+pub const IN_USE_TEXT: &str = "in use by another program";
+
+/// The channel list entry of a channel with this `PCAN_CHANNEL_CONDITION`
+/// value: available (1) as it is; occupied (2, another program has it
+/// open) as not available, "in use by another program"; PCAN-View (3,
+/// open in PCAN-View, which still lets a second program connect) as
+/// available with a note; unavailable (0, no hardware) not listed.
+pub fn channel_entry(h: TPCANHandle, cond: u32) -> Option<ChannelInfo> {
+    let available = cond & PCAN_CHANNEL_AVAILABLE != 0;
+    let occupied = cond & PCAN_CHANNEL_OCCUPIED != 0;
+    let name = channel_name(h);
+    match (available, occupied) {
+        (true, false) => Some(ChannelInfo { handle: h as u32, name, available: true }),
+        (true, true) => Some(ChannelInfo { handle: h as u32, name: format!("{name} (open in PCAN-View)"), available: true }),
+        (false, true) => Some(ChannelInfo { handle: h as u32, name: format!("{name} ({IN_USE_TEXT})"), available: false }),
+        (false, false) => None,
+    }
+}
+
+/// The hint under the channel box for this list: none when a channel is
+/// available; the channels in use when every listed one is in use; else
+/// "no available channel".
+pub fn list_note(v: &[ChannelInfo]) -> Option<String> {
+    if v.iter().any(|c| c.available) {
+        return None;
+    }
+    if v.is_empty() {
+        return Some("no available channel".to_string());
+    }
+    let names: Vec<String> = v.iter().map(|c| channel_name(c.handle as TPCANHandle)).collect();
+    Some(format!("{} {IN_USE_TEXT}", names.join(", ")))
+}
+
 /// Text for a status value (bit field for the bus states).
 pub fn status_text(s: TPCANStatus) -> String {
     if s == PCAN_ERROR_OK {
@@ -320,14 +354,8 @@ impl CanAdapter for PcanAdapter {
     fn list_channels(&mut self) -> Result<Vec<ChannelInfo>, CanError> {
         let mut v = Vec::new();
         for h in PCAN_USB_CHANNELS {
-            if let Ok(cond) = self.api.get_u32(h, PCAN_CHANNEL_CONDITION) {
-                if cond & PCAN_CHANNEL_AVAILABLE != 0 {
-                    let mut name = channel_name(h);
-                    if cond & PCAN_CHANNEL_OCCUPIED != 0 {
-                        name.push_str(" (occupied)");
-                    }
-                    v.push(ChannelInfo { handle: h as u32, name, available: true });
-                }
+            if let Some(c) = self.api.get_u32(h, PCAN_CHANNEL_CONDITION).ok().and_then(|cond| channel_entry(h, cond)) {
+                v.push(c);
             }
         }
         Ok(v)
@@ -494,5 +522,24 @@ mod tests {
         assert_eq!(status_text(PCAN_ERROR_NODRIVER), "Driver not loaded");
         assert_eq!(channel_name(0x51), "PCAN_USBBUS1");
         assert_eq!(channel_name(0x58), "PCAN_USBBUS8");
+    }
+
+    /// The channel condition to the list entry and the hint (no DLL call).
+    #[test]
+    fn channel_condition_texts() {
+        assert!(channel_entry(0x51, PCAN_CHANNEL_UNAVAILABLE).is_none());
+        let a = channel_entry(0x51, PCAN_CHANNEL_AVAILABLE).unwrap();
+        assert_eq!((a.handle, a.name.as_str(), a.available), (0x51, "PCAN_USBBUS1", true));
+        let o = channel_entry(0x52, PCAN_CHANNEL_OCCUPIED).unwrap();
+        assert_eq!((o.handle, o.name.as_str(), o.available), (0x52, "PCAN_USBBUS2 (in use by another program)", false));
+        let v = channel_entry(0x53, PCAN_CHANNEL_AVAILABLE | PCAN_CHANNEL_OCCUPIED).unwrap();
+        assert_eq!((v.name.as_str(), v.available), ("PCAN_USBBUS3 (open in PCAN-View)", true));
+        // The hint under the channel box.
+        assert_eq!(list_note(&[]).as_deref(), Some("no available channel"));
+        assert_eq!(list_note(std::slice::from_ref(&o)).as_deref(), Some("PCAN_USBBUS2 in use by another program"));
+        let o4 = channel_entry(0x54, PCAN_CHANNEL_OCCUPIED).unwrap();
+        assert_eq!(list_note(&[o.clone(), o4]).as_deref(), Some("PCAN_USBBUS2, PCAN_USBBUS4 in use by another program"));
+        assert_eq!(list_note(&[o, a]), None, "an available channel: no hint");
+        assert_eq!(list_note(&[v]), None);
     }
 }

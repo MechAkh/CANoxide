@@ -6,11 +6,13 @@ use super::{theme, App};
 use crate::bus::{BusCommand, BusHandle};
 use crate::can::CanId;
 use crate::canopen::pdo::configs_from_od;
+use crate::dashboard::{age_text, is_stale_periodic};
+use crate::events::Category;
 use crate::library::Library;
 use crate::signals::{RawKind, SignalDef, SignalSource, MIN_POLL_MS};
 use eframe::egui;
 use egui_plot::{Legend, Line, Plot, PlotBounds, PlotPoints};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -173,6 +175,43 @@ pub(crate) fn source_text(s: &SignalSource) -> String {
     }
 }
 
+/// More events than this in view: the markers are drawn without labels.
+const MAX_MARKER_LABELS: usize = 200;
+
+/// The value of a signal at time `t`: the newest point at or before `t`
+/// (`None` before the first point).
+pub(crate) fn value_at(points: &VecDeque<(f64, f64)>, t: f64) -> Option<f64> {
+    let i = points.partition_point(|p| p.0 <= t);
+    i.checked_sub(1).map(|i| points[i].1)
+}
+
+/// `b - a` when both are known (the time between the cursors, the
+/// difference of the values).
+pub(crate) fn delta(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    Some(b? - a?)
+}
+
+/// The cursor that a press at time `x` places or moves: A while it is not
+/// placed, then B, then the nearer one (0 = A, 1 = B).
+pub(crate) fn pick_cursor(a: Option<f64>, b: Option<f64>, x: f64) -> usize {
+    match (a, b) {
+        (None, _) => 0,
+        (Some(_), None) => 1,
+        (Some(a), Some(b)) => usize::from((x - b).abs() < (x - a).abs()),
+    }
+}
+
+/// The marker colour of an event kind (theme tokens).
+fn category_colour(p: &theme::Palette, c: Category) -> egui::Color32 {
+    match c {
+        Category::Warning => p.warning,
+        Category::Good => p.success,
+        Category::Command => p.info,
+        Category::Error => p.error,
+        Category::Link => p.text_secondary,
+    }
+}
+
 fn fmt_val(v: Option<f64>) -> String {
     match v {
         Some(v) if v.fract() == 0.0 && v.abs() < 1e15 => format!("{v:.0}"),
@@ -194,6 +233,18 @@ pub(crate) struct GraphView {
     pub visible: (f64, f64),
     /// The Export range dialog: (from, to) in seconds.
     pub range: Option<(f64, f64)>,
+    /// The cursors are shown (a click or a drag in the plot moves them).
+    pub cursors: bool,
+    /// The time of cursor A and B (s).
+    pub cursor_at: [Option<f64>; 2],
+    /// The cursor that a drag moves.
+    cursor_drag: Option<usize>,
+    /// Tests: the labels of the event markers in view, as last drawn.
+    #[cfg(test)]
+    pub markers: Vec<String>,
+    /// Tests: the plot area, as last drawn.
+    #[cfg(test)]
+    pub plot_rect: Option<egui::Rect>,
     /// Tests: per drawn series, the number of plot points and the time of
     /// the first one, as last drawn.
     #[cfg(test)]
@@ -292,6 +343,10 @@ impl App {
             if zoom.is_some() {
                 self.graph.follow = false;
             }
+            if theme::icon_toggle(ui, &mut self.settings.graph_events, icon::FLAG, "Events", "Events: show node state changes, NMT commands, SDO writes and EMCYs as lines in the plot").changed() {
+                self.mark_settings();
+            }
+            theme::icon_toggle(ui, &mut self.graph.cursors, icon::ARROWS_HORIZONTAL, "Cursors", "Cursors: a click in the plot places cursor A, the next one B, then the nearer one; a drag moves the nearer one. The values at A and B are in the signal table.");
             ui.separator();
             ui.label(icon::CLOCK).on_hover_text("Time window");
             if ui.add(egui::DragValue::new(&mut self.settings.graph_window_s).range(1.0..=3600.0).speed(0.5).suffix(" s")).on_hover_text("Time window").changed() {
@@ -344,7 +399,14 @@ impl App {
             max: Option<f64>,
             count: u64,
             pts: Vec<[f64; 2]>,
+            /// The newest point time and the sample period (stale rule).
+            last_t: Option<f64>,
+            period: Option<f64>,
+            /// The values at cursor A and B.
+            at: [Option<f64>; 2],
         }
+        let cursor_at = self.graph.cursor_at;
+        let stale_on = self.clock_runs();
         let series: Vec<Series> = match self.bus.signals.lock() {
             Ok(s) => s
                 .graph_signals()
@@ -358,7 +420,9 @@ impl App {
                             }
                         }
                     }
-                    Series { id: sig.id, name: sig.def.name.clone(), unit: sig.def.unit.clone(), source: source_text(&sig.def.source), last: sig.last, min: sig.min, max: sig.max, count: sig.count, pts }
+                    let at = cursor_at.map(|c| c.and_then(|t| value_at(sig.points(), t)));
+                    let (last_t, period) = (sig.last_point().map(|p| p.0), sig.period_s());
+                    Series { id: sig.id, name: sig.def.name.clone(), unit: sig.def.unit.clone(), source: source_text(&sig.def.source), last: sig.last, min: sig.min, max: sig.max, count: sig.count, pts, last_t, period, at }
                 })
                 .collect(),
             Err(_) => Vec::new(),
@@ -398,7 +462,9 @@ impl App {
         let follow = self.graph.follow;
         let width = self.settings.graph_line_width;
         let readout = self.settings.graph_cursor_readout;
-        let mut plot = Plot::new("graph_plot").height(plot_h).legend(Legend::default()).x_axis_label("time (s)").allow_drag(!follow).allow_zoom(!follow).allow_scroll(!follow);
+        let cursors = self.graph.cursors;
+        // With the cursors on, a drag in the plot moves a cursor (not the view).
+        let mut plot = Plot::new("graph_plot").height(plot_h).legend(Legend::default()).x_axis_label("time (s)").allow_drag(!follow && !cursors).allow_zoom(!follow).allow_scroll(!follow);
         if !readout {
             plot = plot.show_x(false).show_y(false);
         }
@@ -420,20 +486,129 @@ impl App {
         // A press, drag or scroll in the plot means the user wants to move
         // the view: Follow goes off, and the plot takes the drag from the
         // next frame on.
+        // (With the cursors on, a press or a drag moves a cursor and keeps
+        // Follow.)
         let r = &shown.response;
-        if follow && (r.is_pointer_button_down_on() || r.dragged() || (r.hovered() && ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO || i.zoom_delta() != 1.0))) {
+        let pressed = !cursors && (r.is_pointer_button_down_on() || r.dragged());
+        if follow && (pressed || (r.hovered() && ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO || i.zoom_delta() != 1.0))) {
             self.graph.follow = false;
         }
         let b = shown.transform.bounds();
         self.graph.visible = (b.min()[0], b.max()[0]);
+        let frame = *shown.transform.frame();
+        #[cfg(test)]
+        {
+            self.graph.plot_rect = Some(frame);
+        }
+        if cursors {
+            let x_of = |pos: egui::Pos2| shown.transform.value_from_position(pos).x;
+            if r.drag_started() {
+                if let Some(pos) = r.interact_pointer_pos() {
+                    let k = pick_cursor(self.graph.cursor_at[0], self.graph.cursor_at[1], x_of(pos));
+                    self.graph.cursor_drag = Some(k);
+                }
+            }
+            if let (Some(k), Some(pos)) = (self.graph.cursor_drag, r.interact_pointer_pos()) {
+                if r.dragged() {
+                    self.graph.cursor_at[k] = Some(x_of(pos));
+                }
+            }
+            if r.drag_stopped() {
+                self.graph.cursor_drag = None;
+            }
+            if r.clicked() {
+                if let Some(pos) = r.interact_pointer_pos() {
+                    let x = x_of(pos);
+                    let k = pick_cursor(self.graph.cursor_at[0], self.graph.cursor_at[1], x);
+                    self.graph.cursor_at[k] = Some(x);
+                }
+            }
+        }
+        // Event markers and cursors: painted over the plot (they do not
+        // change the scaling of the axes).
+        let painter = ui.painter_at(frame);
+        let to_x = |t: f64| shown.transform.position_from_point_x(t);
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        if self.settings.graph_events {
+            let t0_us = (b.min()[0].max(0.0) * 1e6) as u64;
+            let t1_us = if b.max()[0] <= 0.0 { 0 } else { (b.max()[0] * 1e6).ceil() as u64 };
+            let in_view: Vec<&crate::events::Event> = self.events.in_range(t0_us, t1_us).collect();
+            #[cfg(test)]
+            {
+                self.graph.markers = in_view.iter().map(|e| e.label()).collect();
+            }
+            let labels = in_view.len() <= MAX_MARKER_LABELS;
+            // Three label rows; a label that fits in none is left out (the
+            // hover text has it).
+            let mut row_end = [f32::NEG_INFINITY; 3];
+            let hover = r.hover_pos().filter(|h| frame.contains(*h));
+            let mut tips: Vec<String> = Vec::new();
+            for e in &in_view {
+                let x = to_x(e.t_s());
+                let c = category_colour(p, e.category());
+                painter.line_segment([egui::pos2(x, frame.top()), egui::pos2(x, frame.bottom())], egui::Stroke::new(1.0_f32, c.gamma_multiply(0.8)));
+                if labels {
+                    let g = painter.layout_no_wrap(e.label(), font.clone(), c);
+                    if let Some(k) = row_end.iter().position(|end| *end < x) {
+                        let pos = egui::pos2(x + 2.0, frame.top() + 2.0 + k as f32 * (g.size().y + 1.0));
+                        painter.rect_filled(egui::Rect::from_min_size(pos, g.size()).expand(1.0), 2.0, p.bg_panel.gamma_multiply(0.85));
+                        row_end[k] = x + 4.0 + g.size().x;
+                        painter.galley(pos, g, c);
+                    }
+                }
+                if hover.is_some_and(|h| (h.x - x).abs() <= 4.0) && tips.len() < 12 {
+                    tips.push(format!("{:.3} s  {}", e.t_s(), e.text));
+                }
+            }
+            if !tips.is_empty() {
+                r.clone().on_hover_ui_at_pointer(|ui| {
+                    for t in &tips {
+                        ui.label(t);
+                    }
+                });
+            }
+        }
+        if cursors {
+            for (k, name) in ["A", "B"].iter().enumerate() {
+                let Some(t) = self.graph.cursor_at[k] else { continue };
+                let x = to_x(t);
+                if x < frame.left() || x > frame.right() {
+                    continue;
+                }
+                let c = p.text_primary;
+                painter.add(egui::Shape::dashed_line(&[egui::pos2(x, frame.top()), egui::pos2(x, frame.bottom())], egui::Stroke::new(1.5_f32, c), 6.0, 4.0));
+                let g = painter.layout_no_wrap(name.to_string(), font.clone(), p.bg_panel);
+                let rect = egui::Rect::from_min_size(egui::pos2(x - g.size().x / 2.0 - 3.0, frame.bottom() - g.size().y - 4.0), g.size() + egui::vec2(6.0, 2.0));
+                painter.rect_filled(rect, 3.0, c);
+                painter.galley(rect.min + egui::vec2(3.0, 1.0), g, p.bg_panel);
+            }
+            // The readout strip under the plot (it wraps; it never covers
+            // the plot).
+            let [a, bt] = self.graph.cursor_at;
+            let t = |v: Option<f64>| v.map_or_else(|| "-".to_string(), |v| format!("{v:.3} s"));
+            let text = match (a, bt) {
+                (None, _) => "Cursors: click in the plot to place cursor A.".to_string(),
+                (Some(_), None) => format!("Cursor A {}. Click again to place cursor B.", t(a)),
+                _ => format!("Cursor A {}   Cursor B {}   \u{394}t {}", t(a), t(bt), t(delta(a, bt))),
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(text).monospace());
+            });
+        }
 
         // Legend table.
         let mut remove = None;
         egui::ScrollArea::both().id_salt("graph_legend").max_height(ui.available_height()).auto_shrink([false, true]).show(ui, |ui| {
-            egui::Grid::new("graph_legend_grid").num_columns(9).striped(self.settings.zebra).show(ui, |ui| {
-                for h in ["", "Show", "Signal", "Source", "Last", "Min", "Max", "Points", ""] {
+            egui::Grid::new("graph_legend_grid").num_columns(if cursors { 12 } else { 9 }).striped(self.settings.zebra).show(ui, |ui| {
+                for h in ["", "Show", "Signal", "Source", "Last", "Min", "Max", "Points"] {
                     ui.strong(h);
                 }
+                if cursors {
+                    for h in ["At A", "At B", "B \u{2212} A"] {
+                        ui.strong(h);
+                    }
+                }
+                ui.strong("");
                 ui.end_row();
                 for (i, s) in series.iter().enumerate() {
                     let (r, painter) = ui.allocate_painter(egui::vec2(14.0, 14.0), egui::Sense::hover());
@@ -448,10 +623,26 @@ impl App {
                     }
                     ui.label(if s.unit.is_empty() { s.name.clone() } else { format!("{} [{}]", s.name, s.unit) });
                     ui.label(egui::RichText::new(&s.source).color(p.text_secondary));
-                    ui.monospace(fmt_val(s.last));
+                    // A signal with no new value for its stale limit (the
+                    // rule of the Dashboard): the last value dimmed.
+                    match s.last_t.filter(|t| stale_on && is_stale_periodic(*t, now, s.period)) {
+                        Some(t) => {
+                            ui.label(egui::RichText::new(fmt_val(s.last)).monospace().color(p.text_disabled)).on_hover_text(format!("no new value for {}", age_text(now - t)));
+                        }
+                        None => {
+                            ui.monospace(fmt_val(s.last));
+                        }
+                    }
                     ui.monospace(fmt_val(s.min));
                     ui.monospace(fmt_val(s.max));
                     ui.monospace(s.count.to_string());
+                    if cursors {
+                        let shown = !self.graph.hidden.contains(&s.id);
+                        let v = |x: Option<f64>| if shown { fmt_val(x) } else { "-".to_string() };
+                        ui.monospace(v(s.at[0]));
+                        ui.monospace(v(s.at[1]));
+                        ui.monospace(v(delta(s.at[0], s.at[1])));
+                    }
                     if ui.small_button("Remove").clicked() {
                         remove = Some(s.id);
                     }
@@ -732,5 +923,34 @@ impl App {
         if keep {
             self.graph.add = Some(d);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_at_a_cursor() {
+        let pts: VecDeque<(f64, f64)> = [(1.0, 10.0), (2.0, 20.0), (3.0, 30.0)].into_iter().collect();
+        assert_eq!(value_at(&pts, 0.5), None, "before the first point");
+        assert_eq!(value_at(&pts, 1.0), Some(10.0), "at a point");
+        assert_eq!(value_at(&pts, 2.5), Some(20.0), "between points: the older one");
+        assert_eq!(value_at(&pts, 99.0), Some(30.0), "after the last point");
+        assert_eq!(value_at(&VecDeque::new(), 1.0), None);
+    }
+
+    #[test]
+    fn cursor_delta_and_pick() {
+        assert_eq!(delta(Some(1.5), Some(4.0)), Some(2.5), "dt and difference");
+        assert_eq!(delta(Some(20.0), Some(10.0)), Some(-10.0));
+        assert_eq!(delta(None, Some(1.0)), None);
+        assert_eq!(delta(Some(1.0), None), None);
+        // A first, then B, then the nearer one.
+        assert_eq!(pick_cursor(None, None, 5.0), 0);
+        assert_eq!(pick_cursor(Some(1.0), None, 0.0), 1);
+        assert_eq!(pick_cursor(Some(1.0), Some(5.0), 2.0), 0);
+        assert_eq!(pick_cursor(Some(1.0), Some(5.0), 4.0), 1);
+        assert_eq!(pick_cursor(Some(1.0), Some(5.0), 3.0), 0, "a tie moves A");
     }
 }

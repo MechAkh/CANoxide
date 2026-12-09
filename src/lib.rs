@@ -12,7 +12,11 @@
 //! `settings`, `bus` (worker thread), `progdl` (program download, CiA
 //! 302-3), `dashboard` (gauge widgets over the signals), `j1939` (J1939
 //! decoder on 29-bit IDs, read only), `update` (the update notice: one
-//! HTTPS GET of the latest GitHub release, GUI only).
+//! HTTPS GET of the latest GitHub release, GUI only), `autotx` (master
+//! heartbeat and automatic NMT Start of the bus worker), `single` (one GUI
+//! window per data folder), `events` (event log and heartbeat watch),
+//! `objnotes` (scaling, unit and bit names per object beside each EDS, and
+//! the value text that uses them).
 
 #![deny(unsafe_code)]
 
@@ -21,6 +25,7 @@ pub const PRODUCT_NAME: &str = "CANoxide";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod analysis;
+pub mod autotx;
 pub mod bus;
 pub mod busload;
 pub mod can;
@@ -31,16 +36,19 @@ pub mod dcf;
 pub mod eds;
 pub mod edscheck;
 pub mod emcy;
+pub mod events;
 pub mod j1939;
 pub mod library;
 pub mod msgstats;
 pub mod netinfo;
+pub mod objnotes;
 pub mod params;
 pub mod progdl;
 pub mod replay;
 pub mod session;
 pub mod settings;
 pub mod signals;
+pub mod single;
 pub mod trace;
 pub mod tracefmt;
 pub mod txlist;

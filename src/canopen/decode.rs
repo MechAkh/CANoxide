@@ -7,6 +7,7 @@ use super::types::{self, DataType, DisplayMode};
 use super::*;
 use crate::can::CanFrame;
 use crate::eds::ObjectDictionary;
+use crate::objnotes::{ObjNote, ObjNotes};
 use crate::j1939::{J1939Id, TpReassembler, PGN_TP_CM, PGN_TP_DT};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -116,6 +117,24 @@ pub struct DecodeContext {
     user: Arc<Vec<crate::usersig::UserSignal>>,
     /// Extended frames are decoded as J1939 (on by default); off: raw.
     j1939: bool,
+    /// The object notes (scaling, unit, bit names) of each node's EDS
+    /// (behind an `Arc`: the context travels in bus commands).
+    notes: Arc<HashMap<u8, Arc<ObjNotes>>>,
+}
+
+/// A mapped object of a known PDO of a node: where its value is in the
+/// frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MappedObject {
+    pub index: u16,
+    pub sub: u8,
+    pub cob_id: u32,
+    /// The first bit of the field in the frame and its length.
+    pub offset: u32,
+    pub bits: u32,
+    pub tpdo: bool,
+    /// "TPDO1", "RPDO2".
+    pub label: String,
 }
 
 impl Default for DecodeContext {
@@ -138,7 +157,7 @@ fn put_pdo(pdos: &mut HashMap<u32, (u8, PdoConfig)>, node: u8, c: PdoConfig) {
 
 impl DecodeContext {
     pub fn new(nodes: HashMap<u8, Arc<ObjectDictionary>>) -> Self {
-        let mut c = DecodeContext { nodes, overrides: HashMap::new(), pdos: HashMap::new(), user: Arc::default(), j1939: true };
+        let mut c = DecodeContext { nodes, overrides: HashMap::new(), pdos: HashMap::new(), user: Arc::default(), j1939: true, notes: Arc::default() };
         c.rebuild();
         c
     }
@@ -221,6 +240,54 @@ impl DecodeContext {
 
     pub fn pdo(&self, cob: u32) -> Option<&(u8, PdoConfig)> {
         self.pdos.get(&cob)
+    }
+
+    /// The object notes of each node (replaces the old ones).
+    pub fn set_notes(&mut self, notes: HashMap<u8, Arc<ObjNotes>>) {
+        self.notes = Arc::new(notes);
+    }
+
+    /// The notes of an object of a node.
+    pub fn note(&self, node: u8, index: u16, sub: u8) -> Option<&ObjNote> {
+        self.notes.get(&node)?.get(index, sub)
+    }
+
+    /// The text of a PDO field of an object of `node` (`raw`, `bits` long):
+    /// the notes text (bit names, scaling, see `objnotes::note_text`), else
+    /// the plain number as before.
+    pub fn field_text(&self, node: u8, index: u16, sub: u8, raw: u64, bits: u32) -> String {
+        self.note_field_text(node, index, sub, raw, bits).unwrap_or_else(|| signal_value(self.dtype_of(Some(node), index, sub), raw, bits))
+    }
+
+    /// The notes text of a PDO field (`None`: the object has no notes
+    /// text, see `objnotes::note_text`).
+    pub fn note_field_text(&self, node: u8, index: u16, sub: u8, raw: u64, bits: u32) -> Option<String> {
+        let note = self.note(node, index, sub);
+        if note.is_none() && !(index == 0x1001 && sub == 0) {
+            return None;
+        }
+        let dt = self.dtype_of(Some(node), index, sub);
+        crate::objnotes::note_text(dt, index, sub, &crate::objnotes::pdo_bytes(dt, raw, bits), note)
+    }
+
+    /// The mapped objects of the known PDOs of `node` (TPDOs and RPDOs, in
+    /// COB-ID order; dummy entries left out).
+    pub fn mapped_objects(&self, node: u8) -> Vec<MappedObject> {
+        let mut cobs: Vec<u32> = self.pdos.iter().filter(|(_, (n, _))| *n == node).map(|(c, _)| *c).collect();
+        cobs.sort_unstable();
+        let mut v = Vec::new();
+        for cob in cobs {
+            let (_, cfg) = &self.pdos[&cob];
+            let mut off = 0u32;
+            for m in &cfg.mapping {
+                let bits = m.bits as u32;
+                if !m.is_dummy() && bits > 0 {
+                    v.push(MappedObject { index: m.index, sub: m.sub, cob_id: cob, offset: off, bits, tpdo: cfg.kind == PdoKind::Tpdo, label: cfg.label() });
+                }
+                off += bits;
+            }
+        }
+        v
     }
 
     fn name_of(&self, node: Option<u8>, index: u16, sub: u8) -> Option<String> {
@@ -706,8 +773,7 @@ fn pdo_text(f: &CanFrame, node: u8, cfg: &PdoConfig, ctx: &DecodeContext) -> Str
             break;
         };
         offset += bits;
-        let dt = od.and_then(|o| o.entry(m.index, m.sub)).and_then(|e| e.dtype());
-        parts.push(format!("{name} = {}", signal_value(dt, raw, bits)));
+        parts.push(format!("{name} = {}", ctx.field_text(node, m.index, m.sub, raw, bits)));
     }
     let mut s = parts.join(", ");
     if short {

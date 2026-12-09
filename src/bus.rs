@@ -7,11 +7,16 @@
 //!
 //! Nothing is sent unless a command asks for it: `Connect` only opens the
 //! channel. SDO signal polling sends only after `SetSignalPolling(true)`.
-//! In listen-only mode every sending command is refused.
+//! In listen-only mode every sending command is refused. The automatic
+//! transmit is opt-in and off by default: the master heartbeat
+//! (`SetMasterHeartbeat`), the automatic NMT Start (`SetAutoStart`) and the
+//! "On connect" entries of the transmit list send only while connected,
+//! never in listen-only mode or a log replay, and stop at disconnect.
 //!
 //! SDO priority: user requests (`Sdo`) first, then the scan, then tasks,
 //! then signal polls. One request at a time.
 
+use crate::autotx::{AutoTx, AutoTxOut, AutoTxState, MasterHeartbeat};
 use crate::busload::{BusLoad, BusLoadStats};
 use crate::can::kvaser::KvaserAdapter;
 use crate::can::pcan::PcanAdapter;
@@ -29,6 +34,7 @@ use crate::canopen::sdo::{SdoClient, SdoError, SdoOutcome, SdoOutput, SdoRequest
 use crate::canopen::task::{SdoTask, StepsTask, TaskResult};
 use crate::canopen::types::DisplayMode;
 use crate::eds::ObjectDictionary;
+use crate::events::{Event, EventKind};
 use crate::msgstats::MsgStats;
 use crate::netinfo::{heartbeat_steps, NetworkOverview, NodeInfoTask};
 use crate::replay::{FileAdapter, LineError, ParsedLog, Rebuild, ReplayPlayer, Speed, Tick};
@@ -67,10 +73,27 @@ pub enum AdapterChoice {
     /// trace capacity (the newest decoded frames sent after a seek); `ctx`
     /// the decoder of the UI trace, for the seek rebuild.
     Replay { path: PathBuf, tail: usize, ctx: DecodeContext },
+    /// A test adapter (unit tests of the worker).
+    #[cfg(test)]
+    Fake(Box<dyn CanAdapter>),
 }
 
 /// Frames fed per service round while a seek is rebuilt.
 const REBUILD_CHUNK: usize = 20_000;
+
+/// The value of an SDO write for the event log: by the type of the EDS
+/// when the decoder knows the object, else 1 to 8 bytes as an unsigned
+/// little-endian number; more than 16 bytes as the byte count.
+fn sdo_value_text(dt: Option<crate::canopen::types::DataType>, data: &[u8]) -> String {
+    if data.len() > 16 {
+        return format!("{} bytes", data.len());
+    }
+    match dt {
+        Some(dt) => crate::canopen::types::format_value(Some(dt), data, DisplayMode::Decimal),
+        None if (1..=8).contains(&data.len()) => crate::canopen::types::le_u64(data).to_string(),
+        None => crate::canopen::types::format_bytes(data, DisplayMode::Hex),
+    }
+}
 
 pub enum BusCommand {
     ListChannels(AdapterKind),
@@ -152,6 +175,12 @@ pub enum BusCommand {
     ReplaySeek { pos_us: u64, ctx: DecodeContext },
     ReplaySpeed(Speed),
     ReplayLoop(bool),
+    // ---- automatic transmit ----
+    /// Produce the master heartbeat (`None`: off). It sends only while
+    /// connected and allowed to send; a change applies at once.
+    SetMasterHeartbeat(Option<MasterHeartbeat>),
+    /// The nodes of the automatic NMT Start.
+    SetAutoStart(Vec<u8>),
     Shutdown,
 }
 
@@ -185,6 +214,13 @@ pub enum BusEvent {
     /// The view state at the new replay position (after a seek or a
     /// restart): the UI replaces its Messages statistics and its trace.
     ReplaySnapshot { msgs: Box<MsgStats>, tail: Vec<(CanFrame, Decoded)> },
+    /// The master heartbeat stopped: a received heartbeat or boot-up has
+    /// its COB-ID (a device uses this node-ID). An `Error` text follows.
+    MasterHeartbeatConflict { node: u8 },
+    /// An event of the event log that only the worker sees with its exact
+    /// bus time: an NMT command sent (by the user or by Auto start), an SDO
+    /// write with its result, connect and disconnect.
+    Logged(crate::events::Event),
 }
 
 /// The state of a replay (for the transport bar).
@@ -244,6 +280,8 @@ pub struct Shared {
     /// The J1939 view: parameter groups, addresses, DM1/DM2 faults (fed
     /// with the received frames while extended IDs are J1939).
     pub j1939: crate::j1939::J1939Monitor,
+    /// The running master heartbeat and automatic Start (status bar).
+    pub auto_tx: AutoTxState,
 }
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -377,6 +415,8 @@ struct Worker {
     sdo: SdoClient,
     /// (index, sub) of the last started transfer, for `Shared::sdo_progress`.
     sdo_current: Option<(u16, u8)>,
+    /// The running SDO write (node, index, sub, data), for the event log.
+    sdo_write: Option<(u8, u16, u8, Vec<u8>)>,
     jobs: VecDeque<Job>,
     running: Running,
     scan: Option<Scan>,
@@ -404,6 +444,8 @@ struct Worker {
     replay: Option<ReplayRun>,
     loading: Option<Loading>,
     pending_log: Option<PendingLog>,
+    /// Master heartbeat and automatic NMT Start.
+    autotx: AutoTx,
     /// The SocketCAN system calls (`ip`, `pkexec`).
     #[cfg(target_os = "linux")]
     ifctl: Box<dyn socketcan::IfControl>,
@@ -421,6 +463,7 @@ impl Worker {
             t0: Instant::now(),
             sdo: SdoClient::default(),
             sdo_current: None,
+            sdo_write: None,
             jobs: VecDeque::new(),
             running: Running::None,
             scan: None,
@@ -445,6 +488,7 @@ impl Worker {
             replay: None,
             loading: None,
             pending_log: None,
+            autotx: AutoTx::default(),
             #[cfg(target_os = "linux")]
             ifctl: Box::new(socketcan::SystemControl),
         }
@@ -620,6 +664,8 @@ impl Worker {
                         };
                         Box::new(SimAdapter::new(node).with_extended_demo(extended_demo))
                     }
+                    #[cfg(test)]
+                    AdapterChoice::Fake(a) => a,
                 };
                 if let Err(e) = a.open(channel, bitrate, listen_only) {
                     self.emit(BusEvent::Error(format!("connect failed: {e}")));
@@ -661,7 +707,19 @@ impl Worker {
                     s.bus_load = BusLoadStats::default();
                     s.signal_polling = false;
                 }
+                // Automatic transmit: never in listen-only mode.
+                if listen_only {
+                    self.autotx.on_disconnect();
+                } else {
+                    let now = self.now_ms();
+                    self.autotx.on_connect(now);
+                    if !self.txlist.start_auto(now).is_empty() {
+                        self.update_tx_shared();
+                    }
+                }
+                self.update_autotx_shared();
                 self.emit(BusEvent::Connected { text, listen_only, replay: false });
+                self.emit(BusEvent::Logged(Event::new(self.now_us(), None, EventKind::Connect)));
             }
             BusCommand::Disconnect => {
                 self.disconnect();
@@ -696,8 +754,8 @@ impl Worker {
                 }
             }
             BusCommand::Nmt { cmd, node } => {
-                if self.guard_send("NMT") {
-                    self.transmit(nmt_frame(cmd, node));
+                if self.guard_send("NMT") && self.transmit(nmt_frame(cmd, node)) {
+                    self.log_nmt(false);
                 }
             }
             BusCommand::Sync => {
@@ -898,6 +956,15 @@ impl Worker {
                     r.player.set_looping(on);
                 }
             }
+            BusCommand::SetMasterHeartbeat(hb) => {
+                let now = self.now_ms();
+                self.autotx.set_heartbeat(hb, now);
+                self.update_autotx_shared();
+            }
+            BusCommand::SetAutoStart(nodes) => {
+                self.autotx.set_auto_start(&nodes);
+                self.update_autotx_shared();
+            }
         }
     }
 
@@ -990,6 +1057,7 @@ impl Worker {
         }
         self.replay = Some(run);
         self.emit(BusEvent::Connected { text, listen_only: true, replay: true });
+        self.emit(BusEvent::Logged(Event::new(0, None, EventKind::Connect)));
     }
 
     fn replay_info(r: &ReplayRun) -> ReplayInfo {
@@ -1156,6 +1224,30 @@ impl Worker {
         lock(&self.shared).txlist = self.txlist.entries.clone();
     }
 
+    fn update_autotx_shared(&self) {
+        lock(&self.shared).auto_tx = self.autotx.state();
+    }
+
+    /// Carry out the result of the automatic transmit for a received frame.
+    fn handle_autotx(&mut self, out: Vec<AutoTxOut>) {
+        if out.is_empty() {
+            return;
+        }
+        for o in out {
+            match o {
+                AutoTxOut::Send(f) => {
+                    if self.transmit(f) {
+                        self.log_nmt(true);
+                    }
+                }
+                AutoTxOut::Info(t) => self.emit(BusEvent::Info(t)),
+                AutoTxOut::Error(t) => self.emit(BusEvent::Error(t)),
+                AutoTxOut::HeartbeatConflict(node) => self.emit(BusEvent::MasterHeartbeatConflict { node }),
+            }
+        }
+        self.update_autotx_shared();
+    }
+
     fn update_scan_shared(&self) {
         let v = self.scan.as_ref().map(|s| (s.done, s.total));
         lock(&self.shared).scan = v;
@@ -1174,6 +1266,11 @@ impl Worker {
     }
 
     fn disconnect(&mut self) {
+        // The bus time of the disconnect: the replay position or the clock.
+        let t_us = match &self.replay {
+            Some(r) => r.player.pos_us(),
+            None => self.now_us(),
+        };
         if self.loading.take().is_some() {
             lock(&self.shared).replay_loading = None;
         }
@@ -1223,10 +1320,33 @@ impl Worker {
             self.polls.clear();
             self.txlist.stop_all();
             self.update_tx_shared();
+            self.autotx.on_disconnect();
+            self.update_autotx_shared();
             self.stop_log(None);
             self.running = Running::None;
+            self.sdo_write = None;
+            self.emit(BusEvent::Logged(Event::new(t_us, None, EventKind::Disconnect)));
             self.emit(BusEvent::Disconnected);
         }
+    }
+
+    /// Log the NMT command of the frame just sent (the newest of the
+    /// batch), with its exact bus time.
+    fn log_nmt(&mut self, auto: bool) {
+        let Some(f) = self.batch.last().copied() else { return };
+        if let Some((cmd, node)) = crate::events::nmt_of(&f) {
+            self.emit(BusEvent::Logged(Event::new(f.timestamp_us, node, EventKind::NmtSent { cmd, auto })));
+        }
+    }
+
+    /// Log the end of an SDO write (user write or a task step).
+    fn log_sdo_write(&mut self, (node, index, sub, data): (u8, u16, u8, Vec<u8>), done: &SdoOutcome) {
+        if done.upload {
+            return;
+        }
+        let value = sdo_value_text(self.decode.entry_type(node, index, sub), &data);
+        let error = done.result.as_ref().err().map(|e| e.to_string());
+        self.emit(BusEvent::Logged(Event::new(self.now_us(), Some(node), EventKind::SdoWrite { index, sub, value, error })));
     }
 
     /// Send a frame; on success it goes to the trace as Tx.
@@ -1284,6 +1404,9 @@ impl Worker {
             self.transmit(f);
         }
         let Some(done) = out.done else { return };
+        if let Some(w) = self.sdo_write.take() {
+            self.log_sdo_write(w, &done);
+        }
         match std::mem::replace(&mut self.running, Running::None) {
             Running::Job(tag) => self.emit(BusEvent::SdoDone { tag, outcome: done }),
             Running::Scan(node) => {
@@ -1329,10 +1452,15 @@ impl Worker {
         let now = self.now_ms();
         let (index, sub) = req.index_sub();
         let upload = req.is_upload();
+        let write = match &req {
+            SdoRequest::Download { data, .. } => Some((node, index, sub, data.clone())),
+            SdoRequest::Upload { .. } => None,
+        };
         match self.sdo.start_opts(node, req, now, opts) {
             Ok(f) => {
                 self.running = running;
                 self.sdo_current = Some((index, sub));
+                self.sdo_write = write;
                 if !self.transmit(f) {
                     let out = self.sdo.cancel();
                     self.handle_sdo_output(SdoOutput { tx: None, burst: Vec::new(), done: out.done });
@@ -1448,6 +1576,8 @@ impl Worker {
                         for t in self.txlist.on_rx(&f) {
                             self.transmit(t);
                         }
+                        let out = self.autotx.on_rx(&f, now);
+                        self.handle_autotx(out);
                     }
                 }
                 Ok(None) => {
@@ -1488,6 +1618,10 @@ impl Worker {
         // Periodic entries of the transmit list.
         if !self.listen_only {
             for f in self.txlist.due(now) {
+                self.transmit(f);
+            }
+            // The master heartbeat.
+            if let Some(f) = self.autotx.due(now) {
                 self.transmit(f);
             }
         }
@@ -1546,6 +1680,250 @@ impl Worker {
             let b = std::mem::take(&mut self.batch);
             self.emit(BusEvent::Frames(b));
         }
+    }
+}
+
+/// The automatic transmit of the worker (master heartbeat, automatic NMT
+/// Start, "On connect" entries of the transmit list) with a fake adapter:
+/// it records the sent frames and returns the frames a test puts in.
+#[cfg(test)]
+mod autotx_tests {
+    use super::*;
+    use crate::can::CanError;
+
+    #[derive(Default)]
+    struct FakeBus {
+        rx: VecDeque<CanFrame>,
+        sent: Vec<(Instant, CanFrame)>,
+    }
+
+    struct FakeAdapter(Arc<Mutex<FakeBus>>);
+
+    impl CanAdapter for FakeAdapter {
+        fn name(&self) -> String {
+            "fake".to_string()
+        }
+        fn list_channels(&mut self) -> Result<Vec<ChannelInfo>, CanError> {
+            Ok(Vec::new())
+        }
+        fn open(&mut self, _channel: u32, _bitrate: Bitrate, _listen_only: bool) -> Result<(), CanError> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+        fn send(&mut self, frame: &CanFrame) -> Result<(), CanError> {
+            lock(&self.0).sent.push((Instant::now(), *frame));
+            Ok(())
+        }
+        fn receive(&mut self, timeout: Duration) -> Result<Option<CanFrame>, CanError> {
+            let f = lock(&self.0).rx.pop_front();
+            if f.is_none() && !timeout.is_zero() {
+                std::thread::sleep(timeout.min(Duration::from_millis(1)));
+            }
+            Ok(f)
+        }
+        fn status(&mut self) -> String {
+            "OK".to_string()
+        }
+    }
+
+    fn spawn() -> BusHandle {
+        BusHandle::spawn(Arc::new(|| {}))
+    }
+
+    /// Connect a new fake adapter; the events until `Connected`.
+    fn connect(bus: &BusHandle, listen_only: bool) -> (Arc<Mutex<FakeBus>>, Vec<BusEvent>) {
+        let fb = Arc::new(Mutex::new(FakeBus::default()));
+        bus.send(BusCommand::Connect { adapter: AdapterChoice::Fake(Box::new(FakeAdapter(fb.clone()))), channel: 0, bitrate: Bitrate::K250, listen_only });
+        let ev = events_until(bus, |e| matches!(e, BusEvent::Connected { .. }));
+        (fb, ev)
+    }
+
+    /// The events until one matches (panics after 5 s).
+    fn events_until(bus: &BusHandle, f: impl Fn(&BusEvent) -> bool) -> Vec<BusEvent> {
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut v = Vec::new();
+        while Instant::now() < end {
+            while let Some(e) = bus.try_recv() {
+                let done = f(&e);
+                v.push(e);
+                if done {
+                    return v;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("event not seen: {v:?}");
+    }
+
+    /// The events of the next `ms` milliseconds.
+    fn events_for(bus: &BusHandle, ms: u64) -> Vec<BusEvent> {
+        let end = Instant::now() + Duration::from_millis(ms);
+        let mut v = Vec::new();
+        while Instant::now() < end {
+            while let Some(e) = bus.try_recv() {
+                v.push(e);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        v
+    }
+
+    fn sent(fb: &Arc<Mutex<FakeBus>>, id: u32) -> Vec<(Instant, CanFrame)> {
+        lock(fb).sent.iter().filter(|(_, f)| f.id == id).copied().collect()
+    }
+
+    fn put(fb: &Arc<Mutex<FakeBus>>, id: u32, data: &[u8]) {
+        lock(fb).rx.push_back(CanFrame::new(id, data));
+    }
+
+    fn wait_until(what: &str, f: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !f() {
+            assert!(Instant::now() < end, "timeout: {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn tx_frames(ev: &[BusEvent], id: u32) -> Vec<CanFrame> {
+        ev.iter().filter_map(|e| if let BusEvent::Frames(v) = e { Some(v.clone()) } else { None }).flatten().filter(|f| f.id == id).collect()
+    }
+
+    #[test]
+    fn master_heartbeat_id_data_period_and_trace() {
+        let bus = spawn();
+        bus.send(BusCommand::SetMasterHeartbeat(Some(MasterHeartbeat::new(1, 50, 0x05))));
+        let t0 = Instant::now();
+        let (fb, _) = connect(&bus, false);
+        wait_until("first heartbeat", || !sent(&fb, 0x701).is_empty());
+        assert!(t0.elapsed() < Duration::from_millis(500), "first frame right after Connect");
+        let ev = events_for(&bus, 400);
+        let v = sent(&fb, 0x701);
+        assert!(v.iter().all(|(_, f)| f.dlc == 1 && f.data[0] == 0x05 && !f.extended && !f.rtr), "{v:?}");
+        assert!((6..=11).contains(&v.len()), "{} frames in about 400 ms at 50 ms", v.len());
+        let gaps: Vec<u128> = v.windows(2).map(|w| w[1].0.duration_since(w[0].0).as_millis()).collect();
+        let mean = gaps.iter().sum::<u128>() / gaps.len() as u128;
+        assert!((40..=70).contains(&mean), "mean period {mean} ms: {gaps:?}");
+        // No boot-up frame.
+        assert!(v.iter().all(|(_, f)| f.data[0] != 0x00));
+        // The frames reach the trace as Tx.
+        let tr = tx_frames(&ev, 0x701);
+        assert!(!tr.is_empty() && tr.iter().all(|f| f.dir == Dir::Tx), "{tr:?}");
+        assert_eq!(lock(&bus.shared).auto_tx.heartbeat, Some(MasterHeartbeat::new(1, 50, 0x05)));
+        // A change applies at once: another node-ID and state.
+        bus.send(BusCommand::SetMasterHeartbeat(Some(MasterHeartbeat::new(2, 50, 0x7F))));
+        wait_until("new heartbeat", || !sent(&fb, 0x702).is_empty());
+        assert_eq!(sent(&fb, 0x702)[0].1.data[0], 0x7F);
+        // Off: no more frames.
+        bus.send(BusCommand::SetMasterHeartbeat(None));
+        events_for(&bus, 50);
+        let n = lock(&fb).sent.len();
+        events_for(&bus, 200);
+        assert_eq!(lock(&fb).sent.len(), n, "frames after off");
+        assert_eq!(lock(&bus.shared).auto_tx, AutoTxState::default());
+    }
+
+    #[test]
+    fn nothing_automatic_in_listen_only() {
+        let bus = spawn();
+        bus.send(BusCommand::SetMasterHeartbeat(Some(MasterHeartbeat::new(1, 20, 0x05))));
+        bus.send(BusCommand::SetAutoStart(vec![16]));
+        let mut e = TxEntry::from_frame(1, "p", &CanFrame::new(0x321, &[1]), Trigger::Periodic { period_ms: 20 });
+        e.auto_start = true;
+        bus.send(BusCommand::TxLoad(vec![e]));
+        let (fb, _) = connect(&bus, true);
+        put(&fb, 0x710, &[0x00]);
+        put(&fb, 0x701, &[0x05]);
+        let ev = events_for(&bus, 300);
+        assert!(lock(&fb).sent.is_empty(), "sent in listen-only: {:?}", lock(&fb).sent);
+        assert!(!ev.iter().any(|e| matches!(e, BusEvent::MasterHeartbeatConflict { .. })), "{ev:?}");
+        let s = lock(&bus.shared);
+        assert_eq!(s.auto_tx, AutoTxState::default());
+        assert!(!s.txlist.iter().any(|e| e.enabled));
+    }
+
+    #[test]
+    fn heartbeat_stops_at_disconnect_and_starts_at_the_next_connect() {
+        let bus = spawn();
+        bus.send(BusCommand::SetMasterHeartbeat(Some(MasterHeartbeat::new(5, 20, 0x05))));
+        let (fb, _) = connect(&bus, false);
+        wait_until("heartbeat", || sent(&fb, 0x705).len() >= 2);
+        bus.send(BusCommand::Disconnect);
+        events_until(&bus, |e| matches!(e, BusEvent::Disconnected));
+        let n = lock(&fb).sent.len();
+        events_for(&bus, 150);
+        assert_eq!(lock(&fb).sent.len(), n, "frames after disconnect");
+        assert_eq!(lock(&bus.shared).auto_tx, AutoTxState::default());
+        let (fb2, _) = connect(&bus, false);
+        wait_until("heartbeat after reconnect", || sent(&fb2, 0x705).len() >= 2);
+    }
+
+    #[test]
+    fn conflict_guard_stops_the_heartbeat() {
+        let bus = spawn();
+        bus.send(BusCommand::SetMasterHeartbeat(Some(MasterHeartbeat::new(1, 20, 0x05))));
+        let (fb, _) = connect(&bus, false);
+        wait_until("heartbeat", || sent(&fb, 0x701).len() >= 2);
+        // Our own frames do not stop it (they are not received).
+        events_for(&bus, 100);
+        assert!(lock(&bus.shared).auto_tx.heartbeat.is_some());
+        // A device with node-ID 1 boots.
+        put(&fb, 0x701, &[0x00]);
+        let ev = events_until(&bus, |e| matches!(e, BusEvent::Error(t) if t == "Master heartbeat stopped: node-ID 1 is used by a device"));
+        assert!(ev.iter().any(|e| matches!(e, BusEvent::MasterHeartbeatConflict { node: 1 })), "{ev:?}");
+        let n = sent(&fb, 0x701).len();
+        events_for(&bus, 150);
+        assert_eq!(sent(&fb, 0x701).len(), n, "heartbeat after the conflict");
+        assert_eq!(lock(&bus.shared).auto_tx.heartbeat, None);
+    }
+
+    #[test]
+    fn auto_start_on_boot_up_and_pre_operational() {
+        let bus = spawn();
+        bus.send(BusCommand::SetAutoStart(vec![16]));
+        let (fb, _) = connect(&bus, false);
+        assert_eq!(lock(&bus.shared).auto_tx.auto_start, vec![16]);
+        put(&fb, 0x710, &[0x00]);
+        events_until(&bus, |e| matches!(e, BusEvent::Info(t) if t == "Auto start: NMT Start sent to node 16 (boot-up)"));
+        let v = sent(&fb, 0x000);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].1.payload(), &[0x01, 16]);
+        // The frame reaches the trace as Tx (the batch goes at the end of the round).
+        events_until(&bus, |e| tx_frames(std::slice::from_ref(e), 0x000).iter().any(|f| f.dir == Dir::Tx && f.payload() == [0x01, 16]));
+        // Within 2 s: no second Start. A node not in the list: none.
+        put(&fb, 0x710, &[0x7F]);
+        put(&fb, 0x711, &[0x00]);
+        events_for(&bus, 100);
+        assert_eq!(sent(&fb, 0x000).len(), 1);
+        // A pre-operational heartbeat after 2 s.
+        std::thread::sleep(Duration::from_millis(2000));
+        put(&fb, 0x710, &[0x7F]);
+        events_until(&bus, |e| matches!(e, BusEvent::Info(t) if t == "Auto start: NMT Start sent to node 16 (pre-operational)"));
+        assert_eq!(sent(&fb, 0x000).len(), 2);
+        assert!(sent(&fb, 0x000).iter().all(|(_, f)| f.data[1] == 16), "never a broadcast");
+    }
+
+    #[test]
+    fn on_connect_entries_start_at_each_connect() {
+        let bus = spawn();
+        let mut auto = TxEntry::from_frame(1, "auto", &CanFrame::new(0x321, &[1]), Trigger::Periodic { period_ms: 20 });
+        auto.auto_start = true;
+        let mut manual = TxEntry::from_frame(2, "manual", &CanFrame::new(0x322, &[2]), Trigger::Manual);
+        manual.auto_start = true;
+        let plain = TxEntry::from_frame(3, "plain", &CanFrame::new(0x323, &[3]), Trigger::Periodic { period_ms: 20 });
+        bus.send(BusCommand::TxLoad(vec![auto, manual, plain]));
+        let (fb, _) = connect(&bus, false);
+        wait_until("auto entry", || sent(&fb, 0x321).len() >= 2);
+        events_for(&bus, 100);
+        assert!(sent(&fb, 0x322).is_empty() && sent(&fb, 0x323).is_empty(), "{:?}", lock(&fb).sent);
+        let on: Vec<u64> = lock(&bus.shared).txlist.iter().filter(|e| e.enabled).map(|e| e.key).collect();
+        assert_eq!(on, vec![1]);
+        // Disconnect stops it (the flag stays), the next Connect starts it again.
+        bus.send(BusCommand::Disconnect);
+        events_until(&bus, |e| matches!(e, BusEvent::Disconnected));
+        assert!(lock(&bus.shared).txlist.iter().all(|e| !e.enabled));
+        assert!(lock(&bus.shared).txlist.iter().find(|e| e.key == 1).is_some_and(|e| e.auto_start));
+        let (fb2, _) = connect(&bus, false);
+        wait_until("auto entry after reconnect", || sent(&fb2, 0x321).len() >= 2);
     }
 }
 

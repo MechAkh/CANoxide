@@ -10,7 +10,8 @@ use crate::analysis::BitRef;
 use crate::can::CanFrame;
 use crate::usersig::{fmt_value, UserSignal};
 use crate::canopen::pdo::MapEntry;
-use crate::msgstats::{tint_strength, Change, MsgKey};
+use crate::canopen::decode::MsgClass;
+use crate::msgstats::{tint_strength, Change, MsgFilter, MsgKey};
 use crate::settings::DetailPos;
 use crate::signals::{RawKind, SignalDef, SignalSource};
 use eframe::egui;
@@ -55,7 +56,10 @@ pub(crate) struct MappedSig {
 #[derive(Default)]
 pub(crate) struct MessagesView {
     pub filter: String,
-    filter_lower: String,
+    /// The type of the Type box (`None`: all).
+    pub class: Option<MsgClass>,
+    /// The parsed filter text and type.
+    parsed: MsgFilter,
     pub sort: MsgSort,
     pub selected: Option<MsgKey>,
     /// The drawn rows (reused; sorted again only when the statistics, the
@@ -77,6 +81,9 @@ pub(crate) struct MessagesView {
     /// The PDO mapping that `mapped` was built from.
     pdo_cache: Option<(MsgKey, Option<NodeMapping>)>,
     mapped: Vec<MappedSig>,
+    /// Tests: the rows drawn dimmed (stale) in the last frame.
+    #[cfg(test)]
+    pub(crate) stale_rows: Vec<MsgKey>,
 }
 
 impl MessagesView {
@@ -84,6 +91,13 @@ impl MessagesView {
     pub(crate) fn on_reset(&mut self) {
         self.clock = None;
         self.dirty = true;
+    }
+
+    /// The filter has a term that does not parse (the box is in the
+    /// error colour; tests).
+    #[cfg(test)]
+    pub(crate) fn filter_error(&self) -> bool {
+        !self.parsed.bad_terms().is_empty()
     }
 
     /// Frames arrived; `latest_us` is the newest time stamp.
@@ -99,7 +113,7 @@ impl MessagesView {
         self.fixed_clock = us;
     }
 
-    fn now_us(&self) -> u64 {
+    pub(super) fn now_us(&self) -> u64 {
         if let Some(t) = self.fixed_clock {
             return t;
         }
@@ -163,6 +177,9 @@ fn hex2(b: u8) -> &'static str {
     let i = b as usize * 2;
     std::str::from_utf8(&HEX[i..i + 2]).unwrap_or("??")
 }
+
+/// The hover text of the filter box.
+const FILTER_HELP: &str = "Terms split at spaces; a row must match every term.\n=701: only the COB-ID 701 (hex; 8 digits or a trailing x: a 29-bit ID).\n700-77F: COB-IDs from 700 to 77F (hex, both ends included; also 29-bit IDs).\nAny other term: a part of the COB-ID, type or node text.\nA term in red is not a valid COB-ID or range and matches nothing.";
 
 const BYTE_HEAD: [&str; 8] = ["B0", "B1", "B2", "B3", "B4", "B5", "B6", "B7"];
 const BYTE_NAME: [&str; 8] = ["Byte 0", "Byte 1", "Byte 2", "Byte 3", "Byte 4", "Byte 5", "Byte 6", "Byte 7"];
@@ -253,10 +270,34 @@ impl App {
         let p = theme::pal(ui);
         // Toolbar.
         theme::toolbar(ui, |ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut self.msgv.filter).hint_text("Filter: COB-ID, type, node").desired_width(200.0));
-            if r.changed() {
-                self.msgv.filter_lower = self.msgv.filter.trim().to_lowercase();
+            let bad = self.msgv.parsed.bad_terms().join(" ");
+            let mut te = egui::TextEdit::singleline(&mut self.msgv.filter).id_salt("msg_filter").hint_text("Filter: =701, 700-77F, text").desired_width(200.0);
+            if !bad.is_empty() {
+                te = te.text_color(p.error);
+            }
+            let r = ui.add(te).on_hover_text(FILTER_HELP);
+            let before = self.msgv.class;
+            let cur = self.msgv.class.map_or("All types", |c| c.label());
+            // As `theme::toolbar_combo`, but tall enough for every type.
+            let w = ui.spacing().combo_width + ui.spacing().item_spacing.x + theme::text_width(ui, "Type", egui::TextStyle::Body);
+            theme::wrap_for(ui, w);
+            egui::ComboBox::new("msg_type", "Type").selected_text(cur).wrap_mode(egui::TextWrapMode::Extend).height(400.0).show_ui(ui, |ui| {
+                // A choice also closes the list after a keyboard or screen
+                // reader click.
+                let mut chosen = ui.selectable_value(&mut self.msgv.class, None, "All types").clicked();
+                for c in MsgClass::ALL {
+                    chosen |= ui.selectable_value(&mut self.msgv.class, Some(c), c.label()).clicked();
+                }
+                if chosen {
+                    ui.memory_mut(|m| m.close_popup());
+                }
+            });
+            if r.changed() || self.msgv.class != before {
+                self.msgv.parsed = MsgFilter::parse(&self.msgv.filter, self.msgv.class);
                 self.msgv.dirty = true;
+            }
+            if !bad.is_empty() {
+                ui.colored_label(p.error, format!("Not a COB-ID or range: {bad}"));
             }
             let before = self.msgv.sort;
             theme::toolbar_combo(ui, "Sort by", Some("Sort by"), self.msgv.sort.label(), None, |ui| {
@@ -302,7 +343,7 @@ impl App {
         if self.msgv.dirty || self.msgv.order_gen != Some(gen) {
             let v = &mut self.msgv;
             v.order.clear();
-            v.order.extend(self.msgs.entries().filter(|e| e.matches(&v.filter_lower)).map(|e| e.key));
+            v.order.extend(self.msgs.entries().filter(|e| v.parsed.matches(e)).map(|e| e.key));
             let m = &self.msgs;
             match v.sort {
                 MsgSort::CobId => v.order.sort_unstable(),
@@ -352,6 +393,12 @@ impl App {
         let zebra = self.settings.zebra;
         let mut clicked: Option<MsgKey> = None;
         let selected = self.msgv.selected;
+        // Stale rows (the rule of the Dashboard): dimmed, the age in the
+        // warning colour. Not while the bus time stands still.
+        let stale_on = self.clock_runs();
+        let now_s = now as f64 / 1e6;
+        #[cfg(test)]
+        let mut stale_rows: Vec<MsgKey> = Vec::new();
         let msgs = &self.msgs;
         let order = &self.msgv.order;
         let dctx = &self.decode_ctx;
@@ -404,6 +451,16 @@ impl App {
                     let Some(e) = order.get(i).and_then(|k| msgs.get(*k)) else { return };
                     let sel = selected == Some(e.key);
                     row.set_selected(sel);
+                    let stale = stale_on && crate::dashboard::is_stale_periodic(e.last_us as f64 / 1e6, now_s, e.period_us.map(|p| p / 1e6));
+                    #[cfg(test)]
+                    if stale {
+                        stale_rows.push(e.key);
+                    }
+                    let dim = |ui: &mut egui::Ui| {
+                        if stale {
+                            ui.visuals_mut().override_text_color = Some(p.text_disabled);
+                        }
+                    };
                     let row_bg = if sel {
                         p.bg_selection
                     } else if zebra && i % 2 == 1 {
@@ -412,24 +469,32 @@ impl App {
                         p.bg_panel
                     };
                     row.col(|ui| {
+                        dim(ui);
                         ui.monospace(key_text(e.key));
                     });
                     row.col(|ui| {
+                        if stale {
+                            ui.multiply_opacity(0.5);
+                        }
                         let (fg, fill) = theme::class_colours(p, e.class);
                         theme::pill(ui, e.label.as_str(), fg, fill, reduce);
                     });
                     row.col(|ui| {
+                        dim(ui);
                         if let Some(n) = e.node {
                             ui.label(n.to_string());
                         }
                     });
                     row.col(|ui| {
+                        dim(ui);
                         ui.monospace(e.count.to_string());
                     });
                     row.col(|ui| {
+                        dim(ui);
                         ui.monospace(cycle_text(e.period_us));
                     });
                     row.col(|ui| {
+                        dim(ui);
                         ui.monospace(if e.rtr { "RTR".to_string() } else { e.dlc.to_string() });
                     });
                     let n = if e.rtr { 0 } else { e.dlc.min(8) as usize };
@@ -438,6 +503,7 @@ impl App {
                             if b >= n {
                                 return;
                             }
+                            dim(ui);
                             let s = &e.bytes[b];
                             let mut k = tint_strength(s.last_change_us, now, fade_us);
                             if mute && e.is_noisy(b) {
@@ -448,17 +514,23 @@ impl App {
                                 fading = true;
                                 ui.painter().rect_filled(ui.max_rect(), 0.0, theme::mix(row_bg, theme::change_tint(p, up), k));
                             }
-                            ui.label(egui::RichText::new(byte_text(e.data[b], dec)).monospace().color(p.text_primary));
+                            ui.label(egui::RichText::new(byte_text(e.data[b], dec)).monospace().color(if stale { p.text_disabled } else { p.text_primary }));
                             if reduce && k > 0.0 {
                                 ui.label(egui::RichText::new(if up { icon::CARET_UP } else { icon::CARET_DOWN }).small().color(p.text_primary));
                             }
                         });
                     }
                     row.col(|ui| {
-                        ui.monospace(age_text(now.saturating_sub(e.last_us)));
+                        let age = age_text(now.saturating_sub(e.last_us));
+                        if stale {
+                            ui.label(egui::RichText::new(age).monospace().color(p.warning)).on_hover_text("No new frame for more than 5 cycle times (at least 2 s)");
+                        } else {
+                            ui.monospace(age);
+                        }
                     });
                     // Decoded text of the newest frame (visible rows only).
                     row.col(|ui| {
+                        dim(ui);
                         let f = CanFrame { id: e.key.id, extended: e.key.extended, rtr: e.rtr, dlc: e.dlc, data: e.data, timestamp_us: e.last_us, dir: e.dir };
                         ui.add(egui::Label::new(crate::canopen::decode::row_text(&f, dctx)).truncate());
                     });
@@ -474,6 +546,10 @@ impl App {
             egui::ScrollArea::horizontal().id_salt("messages_hscroll").show(ui, |ui| table(ui));
         } else {
             table(ui);
+        }
+        #[cfg(test)]
+        {
+            self.msgv.stale_rows = stale_rows;
         }
         if let Some(k) = clicked {
             // A click on the selected row closes the detail pane.
@@ -643,6 +719,7 @@ impl App {
         let (ptr, down) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down()));
         let sparks = &mut self.an.sparks;
         let usigs = &self.an.usigs;
+        let dctx = &self.decode_ctx;
         // The user signals with a bit in the selection (marked in the list).
         let in_sel = signals_overlapping_selection(usigs, key, self.msgv.bit_sel, self.msgv.sel_be, self.decode_ctx.j1939());
         // The grid and the value list scroll (both ways) inside the pane;
@@ -805,7 +882,12 @@ impl App {
                             let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                             ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(2.0_f32, c), egui::StrokeKind::Inside);
                             let v = crate::canopen::pdo::extract_bits(data, s.offset, s.bits);
-                            let vt = v.map_or("-".to_string(), |v| format!("{v} (0x{v:X})"));
+                            // With object notes (scaling, bit names): that text, the raw value after it.
+                            let noted = |v: u64| crate::objnotes::signal_object(&s.def.source).and_then(|(n, i, su)| dctx.note_field_text(n, i, su, v, s.bits));
+                            let vt = v.map_or("-".to_string(), |v| match noted(v) {
+                                Some(t) => format!("{t} (raw {v})"),
+                                None => format!("{v} (0x{v:X})"),
+                            });
                             ui.label(format!("{} = {vt}", s.text)).on_hover_text(format!("bit {}, {} bit", s.offset, s.bits));
                             if s.bits <= 64 {
                                 let us = UserSignal::new(s.text.clone(), key.id, key.extended, s.offset, s.bits);

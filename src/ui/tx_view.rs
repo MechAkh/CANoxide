@@ -1,7 +1,8 @@
 //! Transmit list view: a frame editor (send once, add to the list) and the
 //! list of named frames with a trigger (manual, periodic, on reception).
 //! The bus worker runs the list; an entry sends only while it is started
-//! or when Send is pressed. The list is saved in `txlist.json`.
+//! or when Send is pressed; an entry with "On connect" starts at each
+//! Connect (not in listen-only mode). The list is saved in `txlist.json`.
 
 use super::{theme, App};
 use crate::bus::{BusCommand, BusHandle};
@@ -69,6 +70,9 @@ pub(crate) fn build_frame(s: &SavedFrame) -> Result<CanFrame, String> {
     Ok(f)
 }
 
+/// The hover text of the "On connect" column.
+const ON_CONNECT_HINT: &str = "Start this entry at each Connect";
+
 fn trigger_text(t: &Trigger) -> String {
     match t {
         Trigger::Manual => "manual".to_string(),
@@ -104,6 +108,12 @@ impl TxView {
 }
 
 impl App {
+    /// The entries of the transmit list view (UI tests).
+    #[cfg(test)]
+    pub(crate) fn txv_entries(&self) -> &[TxEntry] {
+        &self.txv.entries
+    }
+
     fn save_txlist(&mut self) {
         if self.data_error.is_some() {
             return;
@@ -179,7 +189,9 @@ impl App {
             if ui.add_enabled(built.is_ok() && trigger.is_ok() && name_ok, egui::Button::new(label)).on_hover_text("Adds the frame; it sends only when you press Send or Start").clicked() {
                 if let (Ok(f), Ok(t)) = (&built, &trigger) {
                     let key = self.txv.editing.unwrap_or_else(|| self.txv.free_key());
-                    let e = TxEntry::from_frame(key, self.txv.edit.name.trim(), f, t.clone());
+                    let mut e = TxEntry::from_frame(key, self.txv.edit.name.trim(), f, t.clone());
+                    // An edit keeps the "On connect" flag of the entry.
+                    e.auto_start = self.txv.entries.iter().find(|x| x.key == key).is_some_and(|x| x.auto_start);
                     match self.txv.entries.iter_mut().find(|x| x.key == key) {
                         Some(x) => *x = e.clone(),
                         None => self.txv.entries.push(e.clone()),
@@ -220,6 +232,7 @@ impl App {
         let mut stop = None;
         let mut edit = None;
         let mut remove = None;
+        let mut auto: Option<(u64, bool)> = None;
         let entries = self.txv.entries.clone();
         let hint = self.send_hint();
         TableBuilder::new(ui)
@@ -233,12 +246,16 @@ impl App {
             .column(Column::initial(170.0).clip(true))
             .column(Column::initial(110.0).clip(true))
             .column(Column::initial(80.0))
+            .column(Column::initial(86.0))
             .column(Column::remainder().at_least(200.0))
             .min_scrolled_height(0.0)
             .header(row_h, |mut h| {
-                for t in ["Name", "ID", "DLC", "Data", "Trigger", "State", ""] {
+                for t in ["Name", "ID", "DLC", "Data", "Trigger", "State", "On connect", ""] {
                     h.col(|ui| {
-                        ui.strong(t);
+                        let r = ui.strong(t);
+                        if t == "On connect" {
+                            r.on_hover_text(ON_CONNECT_HINT);
+                        }
                     });
                 }
             })
@@ -267,6 +284,15 @@ impl App {
                                 theme::pill(ui, "running", p.success, p.success_tint, self.settings.reduce_colour);
                             } else {
                                 ui.label(egui::RichText::new("stopped").color(p.text_secondary));
+                            }
+                        });
+                        row.col(|ui| {
+                            // Manual entries ignore the flag: no box.
+                            if e.trigger != Trigger::Manual {
+                                let mut on = e.auto_start;
+                                if ui.checkbox(&mut on, "").on_hover_text(ON_CONNECT_HINT).changed() {
+                                    auto = Some((e.key, on));
+                                }
                             }
                         });
                         row.col(|ui| {
@@ -328,6 +354,14 @@ impl App {
                     self.txv.rx_text = CanId::new(cob_id, extended).to_string();
                 }
             }
+        }
+        if let Some((k, on)) = auto {
+            if let Some(x) = self.txv.entries.iter_mut().find(|x| x.key == k) {
+                x.auto_start = on;
+                // The worker keeps the running state of the entry.
+                self.bus.send(BusCommand::TxUpsert(x.clone()));
+            }
+            self.save_txlist();
         }
         if let Some(k) = remove {
             self.bus.send(BusCommand::TxRemove(k));

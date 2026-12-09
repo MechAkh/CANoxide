@@ -187,6 +187,8 @@ pub struct Settings {
     pub graph_window_s: f32,
     pub graph_line_width: f32,
     pub graph_cursor_readout: bool,
+    /// The Graph draws the events of the event log as markers.
+    pub graph_events: bool,
     /// Ask before NMT to all nodes and "set heartbeat of all nodes".
     pub confirm_nmt_all: bool,
     /// Ask before a PDO apply / enable / disable.
@@ -240,6 +242,24 @@ pub struct Settings {
     pub update_last_check: Option<u64>,
     /// The version (`x.y.z`) of "Skip this version"; empty: none.
     pub update_skip_version: String,
+    // ---- automatic transmit (all off by default) ----
+    /// Produce the master heartbeat (0x700 + `master_hb_node`) while
+    /// connected (not in listen-only mode, not in a log replay).
+    pub master_hb_enabled: bool,
+    /// Node-ID of the master heartbeat, 1..127.
+    pub master_hb_node: u8,
+    /// Period of the master heartbeat, 10..60000 ms.
+    pub master_hb_period_ms: u32,
+    /// State byte of the master heartbeat: 0x05 Operational, 0x7F
+    /// Pre-operational, 0x04 Stopped.
+    pub master_hb_state: u8,
+    /// Nodes that get NMT Start after their boot-up or pre-operational
+    /// heartbeat ("Auto start").
+    pub auto_start_nodes: Vec<u8>,
+    // ---- one window per data folder ----
+    /// A second start of the GUI with this data folder opens a second
+    /// window (off: it brings the first window to the front and exits).
+    pub allow_multi_instance: bool,
 }
 
 /// How extended (29-bit) IDs are decoded.
@@ -369,6 +389,7 @@ impl Default for Settings {
             graph_window_s: 10.0,
             graph_line_width: 1.5,
             graph_cursor_readout: true,
+            graph_events: false,
             confirm_nmt_all: true,
             confirm_pdo_apply: true,
             confirm_lss: true,
@@ -392,6 +413,12 @@ impl Default for Settings {
             update_check: true,
             update_last_check: None,
             update_skip_version: String::new(),
+            master_hb_enabled: false,
+            master_hb_node: 1,
+            master_hb_period_ms: 500,
+            master_hb_state: 0x05,
+            auto_start_nodes: Vec::new(),
+            allow_multi_instance: false,
         }
     }
 }
@@ -454,6 +481,19 @@ impl Settings {
         if !self.adapter.is_available() {
             self.adapter = AdapterKind::Simulator;
         }
+        self.master_hb_node = self.master_hb_node.clamp(1, 127);
+        self.master_hb_period_ms = self.master_hb_period_ms.clamp(10, 60_000);
+        if !crate::autotx::MASTER_HB_STATES.iter().any(|s| s.0 == self.master_hb_state) {
+            self.master_hb_state = 0x05;
+        }
+        self.auto_start_nodes.retain(|n| (1..=127).contains(n));
+        self.auto_start_nodes.sort_unstable();
+        self.auto_start_nodes.dedup();
+    }
+
+    /// The master heartbeat to produce (`None`: off).
+    pub fn master_heartbeat(&self) -> Option<crate::autotx::MasterHeartbeat> {
+        self.master_hb_enabled.then(|| crate::autotx::MasterHeartbeat::new(self.master_hb_node, self.master_hb_period_ms, self.master_hb_state))
     }
 }
 
@@ -620,6 +660,36 @@ mod tests {
         let (old, err) = Settings::load(&dir);
         assert!(err.is_none(), "{err:?}");
         assert!(old.msg_decimal && old.update_check && old.update_last_check.is_none() && old.update_skip_version.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_transmit_fields_saved_and_old_file() {
+        let dir = temp("autotx");
+        let d = Settings::default();
+        assert!(!d.master_hb_enabled && d.auto_start_nodes.is_empty(), "off by default");
+        assert_eq!((d.master_hb_node, d.master_hb_period_ms, d.master_hb_state), (1, 500, 0x05));
+        assert_eq!(d.master_heartbeat(), None);
+        let s = Settings { master_hb_enabled: true, master_hb_node: 3, master_hb_period_ms: 250, master_hb_state: 0x7F, auto_start_nodes: vec![20, 16], ..Settings::default() };
+        s.save(&dir).unwrap();
+        let (back, err) = Settings::load(&dir);
+        assert!(err.is_none(), "{err:?}");
+        assert!(back.master_hb_enabled);
+        assert_eq!((back.master_hb_node, back.master_hb_period_ms, back.master_hb_state), (3, 250, 0x7F));
+        assert_eq!(back.auto_start_nodes, vec![16, 20]);
+        assert_eq!(back.master_heartbeat().map(|h| h.cob_id()), Some(0x703));
+        // A file of 0.7.0 has none of the fields: all off.
+        std::fs::write(dir.join(SETTINGS_FILE), r#"{"msg_decimal": true}"#).unwrap();
+        let (old, err) = Settings::load(&dir);
+        assert!(err.is_none(), "{err:?}");
+        assert!(old.msg_decimal && !old.master_hb_enabled && old.auto_start_nodes.is_empty());
+        assert_eq!((old.master_hb_node, old.master_hb_period_ms, old.master_hb_state), (1, 500, 0x05));
+        // Values out of range are corrected.
+        std::fs::write(dir.join(SETTINGS_FILE), r#"{"master_hb_node": 0, "master_hb_period_ms": 1, "master_hb_state": 9, "auto_start_nodes": [0, 128, 5, 5]}"#).unwrap();
+        let (bad, err) = Settings::load(&dir);
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!((bad.master_hb_node, bad.master_hb_period_ms, bad.master_hb_state), (1, 10, 0x05));
+        assert_eq!(bad.auto_start_nodes, vec![5]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

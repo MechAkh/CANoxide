@@ -12,7 +12,7 @@ use crate::canopen::decode::DecodeContext;
 use crate::canopen::pdo::extract_bits;
 use crate::canopen::types::{le_u64, DataType};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::Path;
 
@@ -145,11 +145,17 @@ pub struct PollRequest {
     pub sub: u8,
 }
 
+/// The scale, offset and unit that the object notes give a new signal of
+/// an object, by (node, index, sub).
+pub type NoteDefaults = HashMap<(u8, u16, u8), (f64, f64, String)>;
+
 #[derive(Clone, Debug)]
 pub struct SignalStore {
     signals: Vec<Signal>,
     capacity: usize,
     next_id: u64,
+    /// Defaults of new PDO and SDO-poll signals (`add`), from the notes.
+    note_defaults: NoteDefaults,
 }
 
 impl Default for SignalStore {
@@ -238,7 +244,7 @@ pub fn field_bits(start_bit: u32, bits: u32, big_endian: bool) -> Option<Vec<u32
 
 impl SignalStore {
     pub fn new(capacity: usize) -> SignalStore {
-        SignalStore { signals: Vec::new(), capacity: capacity.max(2), next_id: 1 }
+        SignalStore { signals: Vec::new(), capacity: capacity.max(2), next_id: 1, note_defaults: HashMap::new() }
     }
 
     pub fn capacity(&self) -> usize {
@@ -274,10 +280,28 @@ impl SignalStore {
         Some(s)
     }
 
-    /// Add a signal to the Graph; an SDO poll period below 50 ms is raised
-    /// to 50 ms. A signal that the dashboard already samples is reused, so
-    /// that it is polled once.
-    pub fn add(&mut self, def: SignalDef) -> u64 {
+    /// The defaults of new signals from the object notes.
+    pub fn set_note_defaults(&mut self, d: NoteDefaults) {
+        self.note_defaults = d;
+    }
+
+    /// The defaults of a new signal of this source (`None`: no notes).
+    pub fn note_defaults(&self, s: &SignalSource) -> Option<&(f64, f64, String)> {
+        self.note_defaults.get(&crate::objnotes::signal_object(s)?)
+    }
+
+    /// Add a new signal to the Graph; an SDO poll period below 50 ms is
+    /// raised to 50 ms. A PDO or SDO-poll signal without scale, offset and
+    /// unit of its own takes them from the object notes. A signal that the
+    /// dashboard already samples is reused, so that it is polled once.
+    pub fn add(&mut self, mut def: SignalDef) -> u64 {
+        let d = self.note_defaults(&def.source).cloned();
+        crate::objnotes::apply_defaults(&mut def, d.as_ref());
+        self.add_as_is(def)
+    }
+
+    /// Add a signal to the Graph as it is (a saved definition).
+    fn add_as_is(&mut self, def: SignalDef) -> u64 {
         if let Some(s) = self.shared_with(&def, true) {
             s.in_graph = true;
             return s.id;
@@ -541,8 +565,9 @@ impl SignalStore {
         };
         let defs: Vec<SignalDef> = serde_json::from_slice(&b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         let n = defs.len();
+        // Saved signals stay as they were saved (no defaults of the notes).
         for d in defs {
-            self.add(d);
+            self.add_as_is(d);
         }
         Ok(n)
     }
@@ -583,5 +608,39 @@ mod tests {
         assert_eq!(field_bits(6, 4, false), Some(vec![6, 7, 8, 9]));
         assert_eq!(field_bits(1, 4, true), Some(vec![1, 0, 15, 14]));
         assert_eq!(field_bits(62, 4, false), None);
+    }
+
+    #[test]
+    fn new_signals_take_the_note_defaults_saved_ones_do_not() {
+        let mut s = SignalStore::new(100);
+        let mut d = NoteDefaults::new();
+        d.insert((2, 0x6401, 1), (0.001, 0.0, "V".to_string()));
+        s.set_note_defaults(d);
+        let pdo = SignalSource::Pdo { node: 2, index: 0x6401, sub: 1 };
+        let a = s.add(SignalDef::new("a", pdo.clone()));
+        let sa = &s.get(a).unwrap().def;
+        assert_eq!((sa.scale, sa.offset, sa.unit.as_str()), (0.001, 0.0, "V"));
+        // An SDO-poll signal of the same object too.
+        let b = s.add(SignalDef::new("b", SignalSource::SdoPoll { node: 2, index: 0x6401, sub: 1, period_ms: 100, data_type: None }));
+        assert_eq!(s.get(b).unwrap().def.unit, "V");
+        // Values of its own stay; other objects get nothing.
+        let c = s.add(SignalDef { unit: "mV".to_string(), ..SignalDef::new("c", pdo.clone()) });
+        assert_eq!((s.get(c).unwrap().def.scale, s.get(c).unwrap().def.unit.as_str()), (1.0, "mV"));
+        let e = s.add(SignalDef::new("e", SignalSource::Pdo { node: 2, index: 0x6401, sub: 2 }));
+        assert_eq!(s.get(e).unwrap().def.scale, 1.0);
+        // Saved signals are loaded as they were saved.
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let p = std::env::temp_dir().join(format!("canoxide_sig_defaults_{}_{nanos}.json", std::process::id()));
+        let mut plain = SignalStore::new(100);
+        plain.add(SignalDef::new("saved", pdo));
+        plain.save_defs(&p).unwrap();
+        let mut again = SignalStore::new(100);
+        let mut d = NoteDefaults::new();
+        d.insert((2, 0x6401, 1), (0.001, 0.0, "V".to_string()));
+        again.set_note_defaults(d);
+        assert_eq!(again.load_defs(&p).unwrap(), 1);
+        let _ = std::fs::remove_file(&p);
+        let l = &again.find("saved").unwrap().def;
+        assert_eq!((l.scale, l.unit.as_str()), (1.0, ""), "an existing signal is not changed");
     }
 }

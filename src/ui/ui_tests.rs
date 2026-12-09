@@ -1002,7 +1002,10 @@ fn s5_eds_device_od() {
     set_text(&mut h, filter, "1018");
     assert!(has_exact(&h, "Identity object"));
     assert!(has_exact(&h, "Vendor ID"), "filter opens the record");
-    assert!(!has_exact(&h, "Device type"), "filter did not narrow\nUI:\n{}", dump(&h));
+    // (The Manual SDO row names its object, 0x1000 Device type; the table must not.)
+    let manual = right_of(&h, "Index 0x", Role::TextInput);
+    let in_table = h.query_all_by_label("Device type").filter(|n| n.role() == Role::Label).any(|n| (cy(&rect_of(&n)) - cy(&rect_id(&h, manual))).abs() >= 8.0);
+    assert!(!in_table, "filter did not narrow\nUI:\n{}", dump(&h));
 
     // Read 0x1000 and the display modes.
     set_text(&mut h, filter, "1000");
@@ -1708,6 +1711,233 @@ fn s21_confirm_before_write() {
     click_new_button(&mut h, "Write", &before);
     wait_for(&mut h, "written", |h| has(h, "Written node 1 0x1017:00"));
     assert!(cob_count(&h, 0x601) > 0);
+}
+
+/// A label with exactly this text on the row of `anchor`.
+fn label_on_row(h: &H, anchor: NodeId, text: &str) -> bool {
+    let a = rect_id(h, anchor);
+    h.query_all_by_label(text).any(|n| n.role() == Role::Label && (cy(&rect_of(&n)) - cy(&a)).abs() < 8.0)
+}
+
+/// Press Enter in a (focused) text field.
+fn press_enter(h: &mut H, id: NodeId) {
+    node(h, id).focus();
+    h.step();
+    node(h, id).key_press(Key::Enter);
+    step2(h);
+}
+
+fn manual_type(h: &H) -> Option<crate::canopen::types::DataType> {
+    h.state().od.m_type
+}
+
+fn recent_top(h: &H) -> Option<super::od::RecentWrite> {
+    h.state().od.recent.items().first().cloned()
+}
+
+/// Manual SDO box with an EDS: a new Index or Sub sets the type of the
+/// object (a type picked by hand stays until the next change), the object
+/// name beside the fields, Enter in Index / Sub reads.
+#[test]
+fn s21b_manual_sdo_type_from_eds_and_enter_read() {
+    use crate::canopen::types::DataType;
+    let tmp = TempDir::new("s21b");
+    let mut h = build(&tmp.data());
+    add_eds_and_device(&mut h, "Bench");
+    only(&mut h, vec![Tab::Od]);
+    connect(&mut h);
+    assert!(!has_exact(&h, "Type from EDS"), "the button is gone\nUI:\n{}", dump(&h));
+    let index = right_of(&h, "Index 0x", Role::TextInput);
+    let sub = right_of(&h, "Sub", Role::TextInput);
+    assert_eq!(manual_type(&h), Some(DataType::Unsigned32));
+    set_text(&mut h, index, "1017");
+    assert_eq!(manual_type(&h), Some(DataType::Unsigned16), "type of 0x1017 from the EDS");
+    assert!(label_on_row(&h, index, "Producer heartbeat time"), "object name beside the fields\nUI:\n{}", dump(&h));
+    // A type picked by hand stays ...
+    let before = buttons(&h, "INTEGER32");
+    let combo = right_of(&h, "Type", Role::ComboBox);
+    click_id(&mut h, combo);
+    click_new_button(&mut h, "INTEGER32", &before);
+    run_for(&mut h, Duration::from_millis(100));
+    assert_eq!(manual_type(&h), Some(DataType::Integer32), "the type picked by hand");
+    // ... until the next change of Index or Sub.
+    set_text(&mut h, index, "100D");
+    assert_eq!(manual_type(&h), Some(DataType::Unsigned8));
+    assert!(label_on_row(&h, index, "Life time factor"));
+    // No EDS entry: the type stays, no name.
+    set_text(&mut h, index, "2345");
+    assert_eq!(manual_type(&h), Some(DataType::Unsigned8));
+    assert!(!label_on_row(&h, index, "Life time factor"));
+    // A sub-object: its type, "Object / Sub" as the name.
+    set_text(&mut h, index, "1018");
+    set_text(&mut h, sub, "1");
+    assert_eq!(manual_type(&h), Some(DataType::Unsigned32));
+    // Enter in Sub (and in Index) reads.
+    press_enter(&mut h, sub);
+    wait_for(&mut h, "1018:01 read by Enter", |h| has(h, "0x1018:01: 4 byte(s)"));
+    set_text(&mut h, index, "1017");
+    set_text(&mut h, sub, "0");
+    press_enter(&mut h, index);
+    wait_for(&mut h, "1017:00 read by Enter", |h| has(h, "0x1017:00: 2 byte(s)"));
+}
+
+/// Manual SDO box: Enter in Value writes through the question; the question
+/// of an SDO write has "Do not ask again"; the Recent menu fills the fields
+/// or writes again; a write that the device aborts is in the list too.
+#[test]
+fn s21c_manual_sdo_enter_write_recent_do_not_ask() {
+    use crate::canopen::types::DataType;
+    let tmp = TempDir::new("s21c");
+    let mut h = build(&tmp.data());
+    add_eds_and_device(&mut h, "Bench");
+    only(&mut h, vec![Tab::Od]);
+    connect(&mut h);
+    let index = right_of(&h, "Index 0x", Role::TextInput);
+    let sub = right_of(&h, "Sub", Role::TextInput);
+    let value = right_of(&h, "Value", Role::TextInput);
+    // Recent is empty at first.
+    click(&mut h, "Recent");
+    assert!(has_exact(&h, "No write yet"), "\nUI:\n{}", dump(&h));
+    click(&mut h, "Recent");
+    assert!(!has_exact(&h, "No write yet"), "the menu did not close\nUI:\n{}", dump(&h));
+    set_text(&mut h, index, "1017");
+    set_text(&mut h, sub, "0");
+    set_text(&mut h, value, "300");
+    // Enter in Value: the same question as the Write button.
+    let before = buttons(&h, "Write");
+    press_enter(&mut h, value);
+    assert!(has_exact(&h, "Write object"), "no question after Enter\nUI:\n{}", dump(&h));
+    let cb = top_by_label(&h, "Do not ask again", Some(Role::CheckBox));
+    assert!(!toggled(&h, cb), "not ticked at first");
+    click_new_button(&mut h, "Write", &before);
+    wait_for(&mut h, "written", |h| has(h, "Written node 1 0x1017:00"));
+    assert!(h.state().settings.confirm_before_write, "not ticked: the setting stays on");
+    let top = recent_top(&h).expect("a recent write");
+    assert_eq!(top.text(), "0x1017:00 = 300 (UNSIGNED16)");
+    assert_eq!((top.node, top.dtype), (1, Some(DataType::Unsigned16)));
+    // Other fields; a click on the Recent text fills them and sends nothing.
+    set_text(&mut h, index, "100D");
+    set_text(&mut h, value, "7");
+    let sent = cob_count(&h, 0x601);
+    click(&mut h, "Recent");
+    click_role(&mut h, Role::Button, "0x1017:00 = 300 (UNSIGNED16)");
+    assert_eq!(node(&h, index).value().unwrap_or_default(), "1017");
+    assert_eq!(node(&h, sub).value().unwrap_or_default(), "0");
+    assert_eq!(node(&h, value).value().unwrap_or_default(), "300");
+    assert_eq!(manual_type(&h), Some(DataType::Unsigned16));
+    assert!(!has_exact(&h, "Write object"), "a fill asks nothing");
+    run_for(&mut h, Duration::from_millis(150));
+    assert_eq!(cob_count(&h, 0x601), sent, "a fill sends nothing");
+    // The send icon: fills and writes through the question; "Do not ask
+    // again" ticked turns the question off and saves the setting.
+    set_text(&mut h, value, "9");
+    click(&mut h, "Recent");
+    let before = buttons(&h, "Write");
+    click_role(&mut h, Role::Button, "Write 0x1017:00 = 300 (UNSIGNED16)");
+    assert!(has_exact(&h, "Write object"), "the send icon asks first\nUI:\n{}", dump(&h));
+    assert_eq!(node(&h, value).value().unwrap_or_default(), "300");
+    click_role(&mut h, Role::CheckBox, "Do not ask again");
+    click_new_button(&mut h, "Write", &before);
+    assert!(!h.state().settings.confirm_before_write, "the setting is off");
+    assert!(!Settings::load(&tmp.data()).0.confirm_before_write, "and saved");
+    wait_for(&mut h, "written again", |h| cob_count(h, 0x601) > sent && has(h, "Written node 1 0x1017:00"));
+    // Now Enter writes at once; an aborted write is in the list too.
+    set_text(&mut h, index, "2345");
+    set_text(&mut h, value, "1");
+    press_enter(&mut h, value);
+    assert!(!has_exact(&h, "Write object"), "no question any more\nUI:\n{}", dump(&h));
+    wait_for(&mut h, "abort", |h| has(h, "0x2345:00: abort"));
+    let top = recent_top(&h).expect("the aborted write");
+    assert_eq!((top.index, top.value.as_str()), (0x2345, "1"));
+    assert_eq!(h.state().od.recent.items().len(), 2, "the same write twice is one entry");
+}
+
+/// "Do not ask again" is offered only by the question of an SDO write,
+/// never by a danger question or another question.
+#[test]
+fn s21d_do_not_ask_only_for_sdo_write() {
+    let tmp = TempDir::new("s21d");
+    let mut h = build(&tmp.data());
+    only(&mut h, vec![Tab::Od]);
+    h.state_mut().confirm_then(true, "Activate bit rate", "Danger question".to_string(), "Activate", true, |_| {});
+    step2(&mut h);
+    assert!(has_exact(&h, "Activate bit rate"), "\nUI:\n{}", dump(&h));
+    assert!(!has_exact(&h, "Do not ask again"), "danger question with the check box\nUI:\n{}", dump(&h));
+    click_role(&mut h, Role::Button, "Cancel");
+    h.state_mut().confirm_then(true, "NMT to all nodes", "Other question".to_string(), "Send", false, |_| {});
+    step2(&mut h);
+    assert!(has_exact(&h, "NMT to all nodes"));
+    assert!(!has_exact(&h, "Do not ask again"), "other question with the check box\nUI:\n{}", dump(&h));
+    click_role(&mut h, Role::Button, "Cancel");
+    h.state_mut().confirm_sdo_write("Write 2 byte(s)?".to_string(), |_| {});
+    step2(&mut h);
+    assert!(has_exact(&h, "Write object"));
+    assert!(has_exact(&h, "Do not ask again"), "\nUI:\n{}", dump(&h));
+    click_role(&mut h, Role::Button, "Cancel");
+    assert!(h.state().settings.confirm_before_write, "Cancel changes nothing");
+}
+
+/// Messages filter: `=` and range terms, all terms must match, a bad term
+/// in the error colour, and the Type box.
+#[test]
+fn s27b_messages_filter_terms_and_type() {
+    let tmp = TempDir::new("s27b");
+    let mut h = build_sized(&tmp.data(), 1400.0, 900.0);
+    only(&mut h, vec![Tab::Messages]);
+    for (i, id) in [0x181u32, 0x701, 0x702, 0x780].into_iter().enumerate() {
+        msg_frame(&mut h, id, &[0x05], 1000 + i as u64);
+    }
+    step2(&mut h);
+    let rows = |h: &H| ["181", "701", "702", "780"].iter().filter(|r| has_exact(h, r)).map(|r| r.to_string()).collect::<Vec<_>>();
+    assert_eq!(rows(&h), ["181", "701", "702", "780"]);
+    let f = h.query_all_by_role(Role::TextInput).next().map(|n| n.id()).expect("filter field");
+    set_text(&mut h, f, "=701");
+    assert_eq!(rows(&h), ["701"]);
+    set_text(&mut h, f, "700-77F");
+    assert_eq!(rows(&h), ["701", "702"]);
+    set_text(&mut h, f, "700-77F 702");
+    assert_eq!(rows(&h), ["702"]);
+    assert!(!h.state().msgv.filter_error());
+    assert!(!has(&h, "Not a COB-ID or range"));
+    // A bad term: nothing matches, the box is in the error colour.
+    set_text(&mut h, f, "700-7G");
+    assert!(rows(&h).is_empty(), "\nUI:\n{}", dump(&h));
+    assert!(h.state().msgv.filter_error());
+    assert!(has_exact(&h, "Not a COB-ID or range: 700-7G"), "\nUI:\n{}", dump(&h));
+    set_text(&mut h, f, "");
+    assert!(!h.state().msgv.filter_error());
+    assert_eq!(rows(&h).len(), 4);
+    // The Type box, also together with the text.
+    pick(&mut h, "Type", "TPDO");
+    assert_eq!(rows(&h), ["181"]);
+    pick(&mut h, "Type", "Heartbeat");
+    assert_eq!(rows(&h), ["701", "702"], "\nUI:\n{}", dump(&h));
+    set_text(&mut h, f, "=702");
+    assert_eq!(rows(&h), ["702"]);
+    pick(&mut h, "Type", "All types");
+    set_text(&mut h, f, "");
+    assert_eq!(rows(&h).len(), 4);
+}
+
+/// After a node scan, the Messages rows of the scan requests to nodes that
+/// did not answer go; the answered node keeps its row; the trace keeps
+/// every frame.
+#[test]
+fn s27c_scan_rows_removed_from_messages() {
+    let tmp = TempDir::new("s27c");
+    preset(&tmp.data(), Settings { scan_first: 1, scan_last: 4, scan_timeout_ms: 20, ..Settings::default() });
+    let mut h = build(&tmp.data());
+    only(&mut h, vec![Tab::Network]);
+    connect(&mut h);
+    click_role(&mut h, Role::Button, "Scan nodes");
+    wait_for(&mut h, "scan finished", |h| has(h, "Scan finished"));
+    step2(&mut h);
+    let m = &h.state().msgs;
+    assert!(m.get(crate::msgstats::MsgKey::std(0x601)).is_some(), "node 1 answered: its row stays");
+    for n in 2..=4u32 {
+        assert!(m.get(crate::msgstats::MsgKey::std(0x600 + n)).is_none(), "row {:X} stays", 0x600 + n);
+        assert!(cob_count(&h, 0x600 + n) >= 1, "the trace keeps the request to node {n}");
+    }
 }
 
 // ------------------------------------------------- v0.3: trace scrolling
@@ -4194,7 +4424,7 @@ fn sweep_toolbars(h: &mut H, tab: Tab, name: &str, expect_rows: usize) -> Vec<St
 fn toolbar_rows_do_not_overlap() {
     let tmp = TempDir::new("toolbars");
     let mut h = build(&tmp.data());
-    // An active device with an EDS: the Manual SDO row shows Type from EDS.
+    // An active device with an EDS: the Manual SDO row shows the object name.
     add_eds_and_device(&mut h, "Bench");
     // The first faults of each view (all of them would be too long).
     let mut faults = Vec::new();
@@ -4205,7 +4435,10 @@ fn toolbar_rows_do_not_overlap() {
     };
     add(sweep_toolbars(&mut h, Tab::Trace(1), "Trace", 1));
     add(sweep_toolbars(&mut h, Tab::Od, "Object dictionary", 2));
-    assert!(has_exact(&h, "Type from EDS"), "Manual SDO row without Type from EDS\nUI:\n{}", dump(&h));
+    h.set_size(egui::Vec2::new(1600.0, 1200.0));
+    step2(&mut h);
+    let index = right_of(&h, "Index 0x", Role::TextInput);
+    assert!(label_on_row(&h, index, "Device type"), "Manual SDO row without the object name\nUI:\n{}", dump(&h));
     add(sweep_toolbars(&mut h, Tab::Messages, "Messages", 1));
     add(sweep_toolbars(&mut h, Tab::Graph, "Graph", 1));
     add(sweep_toolbars(&mut h, Tab::Network, "Network", 5));
@@ -4583,4 +4816,502 @@ fn socketcan_vcan_screenshots() {
         shot(&mut h, "socketcan_vcan_connection_bar_dark");
         click(&mut h, "Disconnect");
     }
+}
+
+// ------------------------------------------------------- automatic transmit
+
+/// The check boxes without a label (the table cells "Auto start" and
+/// "On connect"), top first.
+fn bare_checkboxes(h: &H) -> Vec<NodeId> {
+    let mut v: Vec<(f64, NodeId)> = h.query_all_by_role(Role::CheckBox).filter(|n| text_of(n).is_empty()).map(|n| (rect_of(&n).y0, n.id())).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v.into_iter().map(|x| x.1).collect()
+}
+
+/// The data bytes of the frames with this COB-ID and direction in Trace 1.
+fn cob_frames(h: &H, id: u32, dir: crate::can::Dir) -> Vec<Vec<u8>> {
+    let t = &h.state().trace;
+    (0..t.view_len_of(0)).filter_map(|i| t.view_row_of(0, i)).filter(|e| e.frame.id == id && e.frame.dir == dir).map(|e| e.frame.payload().to_vec()).collect()
+}
+
+/// Master heartbeat: off by default, "Produce" sends 0x700 + node with the
+/// state byte (Tx in the trace), the status bar shows it, and a device with
+/// the same node-ID (the simulated node 1) stops it: the box goes off, the
+/// saved setting stays on, the error text is shown.
+#[test]
+fn a1_master_heartbeat_row() {
+    let tmp = TempDir::new("a1");
+    preset(&tmp.data(), Settings { master_hb_node: 2, master_hb_period_ms: 100, ..Settings::default() });
+    let mut h = build(&tmp.data());
+    only(&mut h, vec![Tab::Network]);
+    assert!(has_exact(&h, "Master heartbeat"), "no row\nUI:\n{}", dump(&h));
+    let produce = top_by_label(&h, "Produce", Some(Role::CheckBox));
+    assert!(!toggled(&h, produce), "on by default");
+    assert!(!disabled(&h, produce), "editable while not connected");
+    connect(&mut h);
+    run_for(&mut h, Duration::from_millis(300));
+    assert!(cob_frames(&h, 0x702, crate::can::Dir::Tx).is_empty(), "heartbeat while off");
+    assert!(h.state().auto_tx_texts().is_none(), "status item while nothing is automatic");
+    let produce = top_by_label(&h, "Produce", Some(Role::CheckBox));
+    click_id(&mut h, produce);
+    assert!(toggled(&h, produce));
+    assert!(h.state().settings.master_hb_enabled);
+    assert!(has_exact(&h, "Master heartbeat on: 0x702 every 100 ms"), "\nUI:\n{}", dump(&h));
+    wait_for(&mut h, "heartbeat frames", |h| cob_frames(h, 0x702, crate::can::Dir::Tx).len() >= 3);
+    assert!(cob_frames(&h, 0x702, crate::can::Dir::Tx).iter().all(|d| d == &[0x05]));
+    let (full, short, hover) = h.state().auto_tx_texts().expect("status item");
+    assert_eq!(full, "Auto TX: heartbeat 0x702");
+    assert_eq!(short, "Auto TX (1)");
+    assert!(hover.contains("Master heartbeat: 0x702, every 100 ms, Operational (0x05)"), "{hover}");
+    assert!(has(&h, "Auto TX"), "status bar item\nUI:\n{}", dump(&h));
+    // The simulated node has node-ID 1: a master heartbeat on 1 conflicts.
+    {
+        let app = h.state_mut();
+        app.settings.master_hb_node = 1;
+        app.send_auto_tx();
+    }
+    wait_for(&mut h, "conflict", |h| has_exact(h, "Master heartbeat stopped: node-ID 1 is used by a device"));
+    step2(&mut h);
+    let produce = top_by_label(&h, "Produce", Some(Role::CheckBox));
+    assert!(!toggled(&h, produce), "the box is off after the conflict");
+    assert!(h.state().settings.master_hb_enabled, "the saved setting is kept");
+    assert!(h.state().status_error);
+    let n = cob_frames(&h, 0x701, crate::can::Dir::Tx).len();
+    run_for(&mut h, Duration::from_millis(400));
+    assert_eq!(cob_frames(&h, 0x701, crate::can::Dir::Tx).len(), n, "heartbeat after the conflict");
+    assert!(h.state().auto_tx_texts().is_none());
+}
+
+/// The master heartbeat row is disabled in listen-only mode; nothing
+/// automatic is sent.
+#[test]
+fn a2_master_heartbeat_listen_only() {
+    let tmp = TempDir::new("a2");
+    preset(&tmp.data(), Settings { master_hb_enabled: true, master_hb_node: 2, auto_start_nodes: vec![1], ..Settings::default() });
+    let mut h = build(&tmp.data());
+    only(&mut h, vec![Tab::Network]);
+    click_role(&mut h, Role::CheckBox, "Listen only");
+    connect(&mut h);
+    all_disabled(&h, "Produce");
+    run_for(&mut h, Duration::from_millis(400));
+    assert!(cob_frames(&h, 0x702, crate::can::Dir::Tx).is_empty() && cob_frames(&h, 0x000, crate::can::Dir::Tx).is_empty(), "sent in listen-only");
+    assert!(h.state().auto_tx_texts().is_none());
+}
+
+/// Auto start: the node list field and the box of the node table; the
+/// simulated node gets NMT Start after its boot-up at Connect.
+#[test]
+fn a3_auto_start_nodes() {
+    let tmp = TempDir::new("a3");
+    let mut h = build(&tmp.data());
+    only(&mut h, vec![Tab::Network]);
+    let field = right_of(&h, "Auto start nodes", Role::TextInput);
+    set_text(&mut h, field, "1, 20");
+    assert_eq!(h.state().settings.auto_start_nodes, vec![1, 20]);
+    set_text(&mut h, field, "1, 200");
+    assert!(has_exact(&h, "'200' is not a node-ID 1..127"), "\nUI:\n{}", dump(&h));
+    assert_eq!(h.state().settings.auto_start_nodes, vec![1, 20], "a bad list is not used");
+    set_text(&mut h, field, "1");
+    assert_eq!(h.state().settings.auto_start_nodes, vec![1]);
+    // The note of the automatic Start replaces the "Connected" text.
+    click(&mut h, "Connect");
+    wait_for(&mut h, "auto start note", |h| has_exact(h, "Auto start: NMT Start sent to node 1 (boot-up)"));
+    wait_for(&mut h, "NMT Start of node 1", |h| cob_frames(h, 0x000, crate::can::Dir::Tx).contains(&vec![0x01, 0x01]));
+    wait_for(&mut h, "Operational", |h| has(h, " Operational"));
+    assert_eq!(h.state().auto_tx_texts().map(|t| t.0), Some("Auto TX: auto start 1".to_string()));
+    // The box of node 1 in the node table is on; off removes the node.
+    let boxes = bare_checkboxes(&h);
+    assert_eq!(boxes.len(), 1, "one node, one box\nUI:\n{}", dump(&h));
+    assert!(toggled(&h, boxes[0]));
+    click_id(&mut h, boxes[0]);
+    assert!(h.state().settings.auto_start_nodes.is_empty());
+    step2(&mut h);
+    assert_eq!(node(&h, field).value().unwrap_or_default(), "", "the field follows the table");
+    assert!(h.state().auto_tx_texts().is_none());
+    let b = bare_checkboxes(&h)[0];
+    click_id(&mut h, b);
+    assert_eq!(h.state().settings.auto_start_nodes, vec![1]);
+}
+
+/// Transmit list "On connect": a box for periodic and on-receive entries
+/// (none for manual ones); the flag is saved, kept by an edit, and the
+/// entry starts at Connect without Start.
+#[test]
+fn a4_transmit_list_on_connect() {
+    let tmp = TempDir::new("a4");
+    let mut h = build(&tmp.data());
+    only(&mut h, vec![Tab::TxList]);
+    let id = right_of(&h, "ID 0x", Role::TextInput);
+    set_text(&mut h, id, "333");
+    click(&mut h, "Periodic");
+    click(&mut h, "Add to list");
+    set_text(&mut h, id, "334");
+    click(&mut h, "Manual");
+    click(&mut h, "Add to list");
+    assert!(has_exact(&h, "On connect"), "no column\nUI:\n{}", dump(&h));
+    let boxes = bare_checkboxes(&h);
+    assert_eq!(boxes.len(), 1, "a box only for the periodic entry\nUI:\n{}", dump(&h));
+    assert!(!toggled(&h, boxes[0]));
+    click_id(&mut h, boxes[0]);
+    assert!(h.state().txv_entries().iter().any(|e| e.id == 0x333 && e.auto_start));
+    let saved = std::fs::read_to_string(tmp.data().join("txlist.json")).unwrap();
+    assert!(saved.contains("\"auto_start\": true"), "{saved}");
+    // Edit and Update keep the flag.
+    let row = top_by_label(&h, "333", None);
+    let edit = button_on_row(&h, row, "Edit");
+    click_id(&mut h, edit);
+    click(&mut h, "Update entry");
+    assert!(h.state().txv_entries().iter().any(|e| e.id == 0x333 && e.auto_start), "the edit lost the flag");
+    // Connect starts it.
+    connect(&mut h);
+    wait_for(&mut h, "running", |h| has_exact(h, "running"));
+    wait_for(&mut h, "periodic frames", |h| cob_count(h, 0x333) >= 2);
+    assert_eq!(cob_count(&h, 0x334), 0, "the manual entry sent");
+    assert_eq!(h.state().auto_tx_texts().map(|t| t.0), Some("Auto TX: 1 periodic".to_string()));
+}
+
+/// The status bar with the Auto TX item draws no widget over another one
+/// and none outside the window at any width.
+#[test]
+fn a5_status_bar_auto_tx_does_not_overlap() {
+    let tmp = TempDir::new("a5");
+    preset(&tmp.data(), Settings { master_hb_enabled: true, master_hb_node: 2, auto_start_nodes: vec![16], ..Settings::default() });
+    let mut e = crate::txlist::TxEntry::from_frame(1, "cyclic", &crate::can::CanFrame::new(0x333, &[1]), crate::txlist::Trigger::Periodic { period_ms: 100 });
+    e.auto_start = true;
+    crate::txlist::TxList::new(vec![e]).save(&tmp.data().join("txlist.json")).unwrap();
+    let mut h = build(&tmp.data());
+    only(&mut h, vec![Tab::Trace(1)]);
+    connect(&mut h);
+    wait_for(&mut h, "auto TX", |h| h.state().auto_tx_texts().is_some_and(|t| t.0 == "Auto TX: heartbeat 0x702 · 1 periodic · auto start 16"));
+    h.state_mut().set_status("Device Bench saved; the object dictionary was read again and 214 entries were compared with the EDS of the device", false);
+    step2(&mut h);
+    assert!(has(&h, "Auto TX: heartbeat 0x702"), "full text at 1600\nUI:\n{}", dump(&h));
+    let min = super::MIN_WINDOW[0] as u32;
+    let mut faults = Vec::new();
+    for w in (min..=2000).step_by(20) {
+        h.set_size(egui::Vec2::new(w as f32, 800.0));
+        step2(&mut h);
+        theme::toolbar_rects::clear(&h.ctx);
+        step2(&mut h);
+        let rows = theme::toolbar_rects::last_bars(&h.ctx);
+        assert_eq!(rows.len(), 3, "at {w}: the bars are not all recorded");
+        faults.extend(row_faults(&h, rows, &format!("auto TX at {w}")));
+        assert!(has(&h, "Auto TX"), "at {w}: no Auto TX item\nUI:\n{}", dump(&h));
+    }
+    assert!(faults.is_empty(), "{} bar fault(s):\n{}", faults.len(), faults.into_iter().take(12).collect::<Vec<_>>().join("\n"));
+}
+
+// ------------------------------------------- batch B2: stale, events, cursors
+
+/// Messages: a row whose newest frame is older than its stale limit (the
+/// Dashboard rule) is drawn dimmed; a row with one frame (no period) and a
+/// fresh row are not; after Disconnect nothing is stale.
+#[test]
+fn b1_stale_message_row_dimmed() {
+    let tmp = TempDir::new("b1");
+    let mut h = build_sized(&tmp.data(), 1400.0, 900.0);
+    only(&mut h, vec![Tab::Messages]);
+    connect(&mut h);
+    wait_for(&mut h, "bus time past 2.6 s", |h| h.state().msgs.latest_us() > 2_600_000);
+    // 0x3A0: three frames 100 ms apart at 0.1 s (limit 2 s): stale.
+    // 0x3A2: one frame (no period): never stale.
+    for k in 1..=3u64 {
+        msg_frame(&mut h, 0x3A0, &[k as u8], k * 100_000);
+    }
+    msg_frame(&mut h, 0x3A2, &[1], 100_000);
+    step2(&mut h);
+    let key = |id| crate::msgstats::MsgKey { id, extended: false };
+    let stale = h.state().msgv.stale_rows.clone();
+    assert!(stale.contains(&key(0x3A0)), "0x3A0 not dimmed: {stale:?}");
+    assert!(!stale.contains(&key(0x3A2)), "a single frame is stale: {stale:?}");
+    assert!(!stale.contains(&key(0x701)), "the heartbeat row is stale: {stale:?}");
+    click(&mut h, "Disconnect");
+    wait_for(&mut h, "disconnected", |h| has_exact(h, "Connect"));
+    run_for(&mut h, Duration::from_millis(200));
+    assert!(h.state().msgv.stale_rows.is_empty(), "stale while disconnected: {:?}", h.state().msgv.stale_rows);
+}
+
+/// Node state watch: NMT Enter pre-operational on the operational
+/// simulated node gives the status bar warning (and the event), the item
+/// shortens at small width without overlap, and a click acknowledges it.
+#[test]
+fn b2_node_warning_in_the_status_bar() {
+    let tmp = TempDir::new("b2");
+    let mut h = build_sized(&tmp.data(), 2000.0, 800.0);
+    connect(&mut h);
+    start_node(&mut h);
+    wait_for(&mut h, "operational", |h| has(h, " Operational"));
+    assert!(h.state().node_warn.is_empty(), "a warning before the change: {:?}", h.state().node_warn);
+    let pre = top_by_label(&h, "Enter pre-operational", Some(Role::Button));
+    click_id(&mut h, pre);
+    wait_for(&mut h, "warning", |h| has(h, "Node 1: pre-operational"));
+    assert_eq!(h.state().node_warn, vec!["Node 1: pre-operational".to_string()], "reported once");
+    let ev = &h.state().events;
+    assert!(ev.iter().any(|e| e.kind == crate::events::EventKind::NmtSent { cmd: crate::canopen::nmt::NmtCommand::PreOperational, auto: false } && e.node == Some(1)), "no NMT event");
+    assert!(
+        ev.iter().any(|e| e.kind == crate::events::EventKind::NodeState { from: crate::canopen::nmt::NodeState::Operational, to: crate::canopen::nmt::NodeState::PreOperational }),
+        "no state event"
+    );
+    // Two more (synthetic) warnings: the newest is shown with "+2".
+    h.state_mut().node_warn.push("Node 20: heartbeat lost".to_string());
+    h.state_mut().node_warn.push("Node 21: heartbeat back".to_string());
+    h.state_mut().set_status("Device Bench saved; the object dictionary was read again and 214 entries were compared with the EDS of the device", false);
+    step2(&mut h);
+    assert!(has(&h, "Node 21: heartbeat back +2"), "full text at 2000\nUI:\n{}", dump(&h));
+    let min = super::MIN_WINDOW[0] as u32;
+    let mut faults = Vec::new();
+    for w in (min..=2000).step_by(40) {
+        h.set_size(egui::Vec2::new(w as f32, 800.0));
+        step2(&mut h);
+        theme::toolbar_rects::clear(&h.ctx);
+        step2(&mut h);
+        let rows = theme::toolbar_rects::last_bars(&h.ctx);
+        faults.extend(row_faults(&h, rows, &format!("node warning at {w}")));
+        assert!(has(&h, "Node 21"), "at {w}: no warning item\nUI:\n{}", dump(&h));
+    }
+    assert!(faults.is_empty(), "{} bar fault(s):\n{}", faults.len(), faults.into_iter().take(12).collect::<Vec<_>>().join("\n"));
+    h.set_size(egui::Vec2::new(min as f32, 800.0));
+    step2(&mut h);
+    assert!(has(&h, "Node 21 +2") && !has(&h, "Node 21: heartbeat back"), "short form at {min}\nUI:\n{}", dump(&h));
+    // A click acknowledges all: the item goes.
+    let item = h.query_all_by_label_contains("Node 21 +2").next().map(|n| n.id()).expect("warning item");
+    pointer_click(&mut h, item);
+    step2(&mut h);
+    assert!(h.state().node_warn.is_empty());
+    assert!(!has(&h, "Node 21"), "the item is still there\nUI:\n{}", dump(&h));
+}
+
+/// Graph with Events on: an SDO write is a marker with a short label.
+#[test]
+fn b3_graph_event_marker_for_sdo_write() {
+    let tmp = TempDir::new("b3");
+    let mut h = build_sized(&tmp.data(), 1400.0, 900.0);
+    only(&mut h, vec![Tab::Graph]);
+    h.state_mut().add_signal(raw_def("Battery voltage", 0)).unwrap();
+    connect(&mut h);
+    assert!(!h.state().settings.graph_events, "Events on by default");
+    click_role(&mut h, Role::CheckBox, "Events");
+    assert!(h.state().settings.graph_events);
+    let data = 1000u16.to_le_bytes().to_vec();
+    h.state_mut().send_sdo(1, crate::canopen::sdo::SdoRequest::Download { index: 0x1017, sub: 0, data }, super::od::Pending::Manual { write: true });
+    wait_for(&mut h, "SDO marker", |h| h.state().graph.markers.iter().any(|m| m == "SDO 1017=1000"));
+    let e = h.state().events.iter().find(|e| matches!(e.kind, crate::events::EventKind::SdoWrite { .. })).cloned().unwrap();
+    assert_eq!(e.text, "SDO write node 1 0x1017:00 = 1000: ok");
+    // Off: no markers drawn.
+    click_role(&mut h, Role::CheckBox, "Events");
+    assert!(!h.state().settings.graph_events);
+}
+
+/// Graph with Cursors on: two clicks place A and B, the readout shows
+/// the time between them and the table the values at A and B; Follow
+/// stays on.
+#[test]
+fn b4_graph_cursors_readout() {
+    let tmp = TempDir::new("b4");
+    let mut h = build_sized(&tmp.data(), 1400.0, 900.0);
+    only(&mut h, vec![Tab::Graph]);
+    let id = h.state_mut().add_signal(raw_def("Battery voltage", 0)).unwrap();
+    if let Ok(mut s) = h.state().bus.signals.lock() {
+        for i in 0..=600 {
+            s.push_raw(id, i as f64 * 0.1, i as f64);
+        }
+    }
+    h.state_mut().graph.paused_at = Some(60.0);
+    step2(&mut h);
+    click_role(&mut h, Role::CheckBox, "Cursors");
+    assert!(has(&h, "Cursors: click in the plot to place cursor A."), "\nUI:\n{}", dump(&h));
+    let r = h.state().graph.plot_rect.expect("plot drawn");
+    click_at(&mut h, egui::pos2(r.left() + r.width() * 0.3, r.center().y), false);
+    click_at(&mut h, egui::pos2(r.left() + r.width() * 0.7, r.center().y), false);
+    let [a, b] = h.state().graph.cursor_at;
+    let (a, b) = (a.expect("cursor A"), b.expect("cursor B"));
+    assert!(a < b && a > 50.0 && b < 60.0, "A {a}, B {b}");
+    assert!(has(&h, "\u{394}t"), "no readout\nUI:\n{}", dump(&h));
+    for c in ["At A", "At B", "B \u{2212} A"] {
+        assert!(has_exact(&h, c), "no column {c}\nUI:\n{}", dump(&h));
+    }
+    // The value at a cursor: the newest point at or before it (10 per s).
+    let want = |t: f64| ((t * 10.0 + 1e-9).floor()).to_string();
+    assert!(has_exact(&h, &want(a)) && has_exact(&h, &want(b)), "values {} / {}\nUI:\n{}", want(a), want(b), dump(&h));
+    assert!(h.state().graph.follow, "a click with the cursors on switched Follow off");
+}
+
+// ------------------------------------------------ object notes, live values
+
+/// The Value text of the entry row whose Sub cell is `sub` (the topmost).
+fn od_value(h: &H, sub: &str) -> String {
+    cell_text(h, top_by_label(h, sub, Some(Role::Label)), "Value")
+}
+
+/// The Value text of the VAR row `index` (its index button).
+fn od_var_value(h: &H, index: &str) -> String {
+    cell_text(h, top_by_label(h, index, Some(Role::Button)), "Value")
+}
+
+/// A PDO value in the Value column, with its "PDO" tag; the error register
+/// 0x1001 with its bit names; an SDO read replaces a PDO value.
+#[test]
+fn b1_od_pdo_value_and_error_register() {
+    let tmp = TempDir::new("b1a");
+    let mut h = build(&tmp.data());
+    add_eds_and_device(&mut h, "Live");
+    connect(&mut h);
+    only(&mut h, vec![Tab::Od]);
+    let filter = right_of(&h, "Filter", Role::TextInput);
+    set_text(&mut h, filter, "6000");
+    assert_eq!(od_value(&h, "01"), "\u{2014}", "no value before the node sends");
+    assert!(!has_exact(&h, "PDO"), "no PDO tag yet\nUI:\n{}", dump(&h));
+    start_node(&mut h);
+    only(&mut h, vec![Tab::Od]);
+    // TPDO1 carries 6000:01 and 6000:02 (UNSIGNED8).
+    wait_for(&mut h, "a PDO value of 6000:01", |h| od_value(h, "01").starts_with("0x") && has_exact(h, "PDO"));
+    assert_eq!(od_value(&h, "01").len(), 4, "UNSIGNED8 in hex: {:?}", od_value(&h, "01"));
+    assert!(count_exact(&h, "PDO") >= 2, "both mapped subs are tagged\nUI:\n{}", dump(&h));
+    click(&mut h, "Decimal");
+    assert!(od_value(&h, "01").parse::<u64>().is_ok(), "the display mode applies: {:?}", od_value(&h, "01"));
+    click(&mut h, "Hex");
+
+    // Error register: two bits set by a simulator EMCY, then an SDO read.
+    h.state().bus.send(BusCommand::SimEmcy { code: 0x2310, reg: 0x03 });
+    set_text(&mut h, filter, "1001");
+    let row = top_by_label(&h, "1001", Some(Role::Button));
+    let id = button_on_row(&h, row, "Read");
+    click_id(&mut h, id);
+    wait_for(&mut h, "0x1001 read", |h| od_var_value(h, "1001") == "0x03 = generic | current");
+    // An object that no PDO carries has no tag.
+    assert!(!has_exact(&h, "PDO"), "0x1001 is not in a PDO\nUI:\n{}", dump(&h));
+    h.state().bus.send(BusCommand::SimEmcy { code: 0, reg: 0 });
+    click_id(&mut h, id);
+    wait_for(&mut h, "0x1001 read again", |h| od_var_value(h, "1001") == "0x00 = -");
+}
+
+/// "Scaling and bits": the dialog saves the notes file, the table shows the
+/// scaled value, then the bit names (they win), Clear restores the raw
+/// value; a named bit goes to the Graph from its PDO; new signals take the
+/// scaling.
+#[test]
+fn b1_od_scaling_and_bits_dialog() {
+    let tmp = TempDir::new("b1b");
+    preset(&tmp.data(), Settings { confirm_before_write: false, ..Settings::default() });
+    let mut h = build(&tmp.data());
+    add_eds_and_device(&mut h, "Notes");
+    only(&mut h, vec![Tab::Od]);
+    // Without a selected object the action is disabled.
+    all_disabled(&h, "Scaling and bits...");
+    connect(&mut h);
+    let filter = right_of(&h, "Filter", Role::TextInput);
+    set_text(&mut h, filter, "2001");
+    let row = top_by_label(&h, "2001", Some(Role::Button));
+    let edit = cell(&h, row, "New value", Some(Role::TextInput)).expect("New value field");
+    set_text(&mut h, edit, "7");
+    let id = button_on_row(&h, row, "Write");
+    click_id(&mut h, id);
+    wait_for(&mut h, "written", |h| has_exact(h, "Written node 1 0x2001:00"));
+    assert_eq!(od_var_value(&h, "2001"), "0x07");
+
+    // Select the object, open the dialog: factor, offset, unit, 8 bit rows.
+    click_id(&mut h, row);
+    click(&mut h, "Scaling and bits...");
+    assert!(has_exact(&h, "Scaling and bits"), "dialog\nUI:\n{}", dump(&h));
+    assert!(has(&h, "Notes file: test.notes.json"));
+    for b in 0..8 {
+        assert!(has_exact(&h, &format!("Bit {b}")), "bit row {b}");
+    }
+    assert!(!has_exact(&h, "Bit 8"));
+    let factor = right_of(&h, "Factor", Role::TextInput);
+    set_text(&mut h, factor, "0.5");
+    let unit = right_of(&h, "Unit", Role::TextInput);
+    set_text(&mut h, unit, "V");
+    click(&mut h, "Save");
+    assert!(!has_exact(&h, "Scaling and bits"), "dialog closed\nUI:\n{}", dump(&h));
+    assert!(has(&h, "Scaling and bits of 0x2001:00 saved (test.notes.json)"), "\nUI:\n{}", dump(&h));
+    let file = tmp.data().join("eds").join("test.notes.json");
+    let text = std::fs::read_to_string(&file).expect("notes file");
+    assert!(text.contains("\"2001:00\"") && text.contains("\"factor\": 0.5") && text.contains("\"unit\": \"V\""), "{text}");
+    assert_eq!(od_var_value(&h, "2001"), "3.5 V", "the table shows the scaled value");
+    // New signals of the object take the scaling; a saved one keeps its own.
+    let def = h.state().with_note_defaults(crate::signals::SignalDef::new("m", crate::signals::SignalSource::Pdo { node: 1, index: 0x2001, sub: 0 }));
+    assert_eq!((def.scale, def.offset, def.unit.as_str()), (0.5, 0.0, "V"));
+    let poll = crate::signals::SignalSource::SdoPoll { node: 1, index: 0x2001, sub: 0, period_ms: 200, data_type: None };
+    assert!(h.state().bus.signals.lock().unwrap().note_defaults(&poll).is_some(), "SDO-poll signals too");
+
+    // Bit names win over the scaling.
+    click(&mut h, "Scaling and bits...");
+    let b0 = right_of(&h, "Bit 0", Role::TextInput);
+    set_text(&mut h, b0, "low");
+    let b1 = right_of(&h, "Bit 1", Role::TextInput);
+    set_text(&mut h, b1, "one");
+    // 0x2001 is in TPDO2 of the EDS (COB-ID 0x301): a named bit goes to the Graph.
+    assert!(disabled(&h, top_by_label(&h, "Add bit 2 to graph", Some(Role::Button))), "an unnamed bit has no action");
+    click(&mut h, "Add bit 0 to graph");
+    assert!(has(&h, "Signal N1 2001:00 bit 0 low added to the Graph"), "\nUI:\n{}", dump(&h));
+    let src = h.state().bus.signals.lock().unwrap().find("N1 2001:00 bit 0 low").map(|s| s.def.source.clone());
+    assert_eq!(src, Some(crate::signals::SignalSource::Raw { cob_id: 0x301, extended: false, start_bit: 0, bits: 1, raw_kind: crate::signals::RawKind::Unsigned, big_endian: false }));
+    click(&mut h, "Save");
+    assert_eq!(od_var_value(&h, "2001"), "0x07 = low | one | bit 2");
+
+    // Clear: the raw value again, the entry is gone from the file.
+    click(&mut h, "Scaling and bits...");
+    click(&mut h, "Clear");
+    assert!(!has_exact(&h, "Scaling and bits"), "dialog closed\nUI:\n{}", dump(&h));
+    assert_eq!(od_var_value(&h, "2001"), "0x07");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("2001:00"), "{text}");
+}
+
+/// A notes file that does not parse: one warning, the file is not changed,
+/// values show raw.
+#[test]
+fn b1_od_bad_notes_file() {
+    let tmp = TempDir::new("b1c");
+    let mut h = build(&tmp.data());
+    add_eds_and_device(&mut h, "Bad");
+    drop(h);
+    // The next start finds a notes file that does not parse.
+    let file = tmp.data().join("eds").join("test.notes.json");
+    std::fs::write(&file, b"{ broken").unwrap();
+    let mut h = build(&tmp.data());
+    only(&mut h, vec![Tab::Od]);
+    wait_for(&mut h, "warning", |h| h.state().status.starts_with("Notes file not read, it is ignored:"));
+    assert!(has(&h, "test.notes.json"), "the warning names the file
+UI:
+{}", dump(&h));
+    assert_eq!(std::fs::read(&file).unwrap(), b"{ broken", "the file is kept as it is");
+    assert!(h.state().notes_cache.get("test.eds").is_some_and(|e| e.error.is_some() && e.notes.is_empty()));
+}
+
+/// "Read all objects": the question, the progress, the values in the table.
+#[test]
+fn b1_od_read_all_objects() {
+    let tmp = TempDir::new("b1d");
+    let mut h = build(&tmp.data());
+    add_eds_and_device(&mut h, "All");
+    only(&mut h, vec![Tab::Od]);
+    all_disabled(&h, "Read all objects");
+    connect(&mut h);
+    let od = h.state_mut().active_od().unwrap().unwrap();
+    let n = super::od::read_all_items(&od).len();
+    assert!(n > 20, "objects to read: {n}");
+    let before = buttons(&h, "Read");
+    click(&mut h, "Read all objects");
+    assert!(has(&h, &format!("Read {n} objects from node 1?")), "question\nUI:\n{}", dump(&h));
+    assert!(h.state().od.read_job_progress().is_none(), "nothing before the answer");
+    click_new_button(&mut h, "Read", &before);
+    assert!(h.state().od.read_job_progress().is_some_and(|(_, t)| t == n), "job started");
+    wait_for(&mut h, "all read", |h| h.state().od.read_job_progress().is_none());
+    assert!(h.state().status.starts_with(&format!("Read {n} objects from node 1")), "status {:?}", h.state().status);
+    let filter = right_of(&h, "Filter", Role::TextInput);
+    set_text(&mut h, filter, "1000");
+    assert_eq!(od_var_value(&h, "1000"), "0x00030191");
+    set_text(&mut h, filter, "1018");
+    assert_eq!(od_value(&h, "01"), "0x0000069B");
+    assert_eq!(od_value(&h, "04"), "0x00000000");
+    // Cancel stops after the read in flight.
+    let before = buttons(&h, "Read");
+    click(&mut h, "Read all objects");
+    click_new_button(&mut h, "Read", &before);
+    assert!(h.state().od.read_job_progress().is_some());
+    click(&mut h, "Cancel");
+    assert!(h.state().od.read_job_progress().is_none(), "cancelled");
+    assert!(h.state().status.starts_with("Read all objects cancelled after"), "status {:?}", h.state().status);
 }

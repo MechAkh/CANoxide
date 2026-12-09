@@ -3,6 +3,127 @@
 The notable changes of each release. The release pages on GitHub have the
 download files and their SHA-256 checksums.
 
+## Unreleased
+
+### New
+
+- **Master heartbeat (off by default):** the Network view has a row
+  "Master heartbeat" (Produce, node-ID, period, state). While connected,
+  CANoxide sends the heartbeat `0x700 + node-ID` with the state byte
+  (Operational, Pre-operational or Stopped) every period, the first frame
+  at once. No boot-up frame is sent. When a heartbeat or boot-up with the
+  same COB-ID is received (a device uses this node-ID), the master
+  heartbeat stops and an error text says so.
+- **Auto start (off by default):** a node in the "Auto start nodes" list
+  (or with the "Auto start" box in the node table) gets NMT Start when its
+  boot-up or pre-operational heartbeat is received. At most one Start per
+  node in 2 s; after 5 Starts in 60 s without an operational heartbeat
+  the Auto start of that node stops until the next Connect. Each Start is
+  in the trace and in the status line. Never to all nodes.
+- **Transmit list "On connect" (off by default):** a periodic or
+  on-receive entry with "On connect" starts at each Connect, as if Start
+  was pressed. Disconnect stops it as before.
+- All three are never active in listen-only mode or in a log replay, and
+  stop at disconnect. While anything sends by itself, the status bar
+  shows an "Auto TX" item (for example `Auto TX: heartbeat 0x701 ·
+  2 periodic · auto start 16`) in the warning colour; the hover text
+  lists the entries.
+- **Manual SDO box, Recent:** the "Recent" menu lists the last 10
+  different writes of the box in this run (newest first, not saved), as
+  `0x2001:00 = 12000 (UNSIGNED16)`. A click on the text fills the fields
+  and sends nothing; the send icon fills the fields and writes (with the
+  question when it is on). A write that the device aborts is listed too.
+- **Manual SDO box, Enter:** Enter in Value writes (the same checks and
+  question as Write); Enter in Index or Sub reads.
+- **"Do not ask again"** in the question of an SDO write ("Write object"):
+  ticked and confirmed, it turns off Settings > Safety > Confirm before SDO
+  write. Danger questions never have it.
+- **Messages filter terms:** the filter text is split at spaces and a row
+  must match each term. `=701` shows only that COB-ID, `700-77F` a range
+  (hex, both ends included; 29-bit IDs too); other terms are a part of the
+  row text as before. A term that looks like `=` or a range but is not
+  valid matches nothing and is shown in red.
+- **Messages Type box:** show only the rows of one message type (TPDO,
+  Heartbeat, SDO req and so on); it works together with the filter text.
+- **One window per data folder:** a second start of CANoxide with the same
+  data folder brings the open window to the front and exits (Windows; if
+  the window is not found: "CANoxide is already running"). On Linux the
+  second start shows "CANoxide is already running" and exits. New setting
+  Settings > Data folder > "Allow more than one window" (off), and the
+  switch `--new-instance` for one start, for two adapters in two windows.
+- **Stale values:** in the Messages view a row whose newest frame is older
+  than 5 cycle times (at least 2 s) is dimmed and its Age is in the
+  warning colour; in the Graph signal table the Last value of such a
+  signal is dimmed (hover: "no new value for 17 min"). The rule is the one
+  of the Dashboard. A row with one frame is never stale. Nothing is stale
+  while not connected or while a replay is paused.
+- **Node state watch:** a node that has sent heartbeats and sends none for
+  3 heartbeat periods (at least 2 s) is "Lost" in the Network node table
+  (warning colour, with the time since its last heartbeat). The next
+  heartbeat ends it. Operational to Pre-operational or Stopped, a boot-up,
+  heartbeat lost and heartbeat back give a status bar warning (for example
+  `Node 16: pre-operational`, `+2` when there are more, the list on
+  hover); a click acknowledges all. The first heartbeat after Connect is
+  not a change. Connect and Disconnect clear the warnings. Nothing is sent.
+- **Event log:** node state changes, heartbeat lost and back, NMT commands
+  (by the user or by Auto start), SDO writes with the result, EMCYs,
+  Connect and Disconnect are kept with their bus time (the newest
+  10 000). Clear in the Trace clears it too. It is not saved yet.
+- **Graph, Events (off by default, saved):** each event in view is a thin
+  line with a short label (`SDO 2001=12000`, `NMT start 16`, `16 pre-op`);
+  the full text on hover. With more than 200 events in view the labels
+  are left out. The markers do not change the scaling.
+- **Graph, Cursors:** a click in the plot places cursor A, the next click
+  B, then the nearer one; a drag moves the nearer one. A line under the
+  plot shows both times and Δt; the signal table shows the values at A
+  and B (the newest point at or before the cursor) and B − A. In Follow
+  mode the cursors keep their time.
+- **Scaling and bits:** in the Object dictionary, "Scaling and bits..."
+  (toolbar, for the selected object, or a right-click on a name) sets a
+  factor, an offset, a unit and a name per bit of an object (8, 16, 24 or
+  32 bit rows by the type). They are saved in a notes file beside the EDS
+  in the library (`MyDevice.eds` -> `MyDevice.notes.json`). A value then
+  shows as `0x82 = ready | fault` (the names of the set bits; `bit 3` for a
+  set bit without a name) or as `12.029 V` (raw x factor + offset, with
+  the digits of the factor); bit names win over scaling. The raw value is
+  on the hover text, in the Hex or Decimal mode. This applies in the
+  Object dictionary, in the decoded PDO texts of the Trace and Messages
+  views, and in the mapped values of the Messages bit view. A notes file
+  that cannot be read gives one warning and is ignored; Save in the
+  dialog replaces it and keeps the old file as `.notes.json.bad`. Removing
+  an EDS from the library removes its notes file.
+- **Error register 0x1001** shows its bits by name, for example
+  `0x03 = generic | current`, also without a notes file.
+- **Signals from the notes:** a new PDO or SDO-poll signal without a scale,
+  offset and unit of its own takes them from the notes; saved signals do
+  not change. A named bit of an object in a known PDO goes to the Graph
+  from the dialog ("Add to graph", a 1-bit raw signal of the PDO frame);
+  an object in no PDO says "not in a PDO".
+- **Live values in the Object dictionary:** the Value column shows the
+  newest value of an object from a PDO of the active device (mapping from
+  the EDS or from "read PDOs") with a small "PDO" tag; the hover text
+  names the PDO and the age. An SDO read or write replaces it until a
+  newer PDO frame comes.
+- **Read all objects:** a toolbar button of the Object dictionary reads
+  every readable object of the device once by SDO, one after the other,
+  with progress and Cancel. It asks first ("Read N objects from node
+  X?") and never writes. Write-only and DOMAIN objects are left out.
+
+### Changed
+
+- **Manual SDO box:** a new Index or Sub of an object of the EDS sets the
+  Type box to the type of the object; a type picked by hand stays until the
+  next change. The object name is shown beside the fields (long names cut,
+  the full name on hover). The "Type from EDS" button is gone.
+- **Messages after a node scan:** the rows of the scan requests (0x601 to
+  0x67F) to nodes that did not answer are removed when they hold nothing
+  but the scan's own frame. The Trace keeps every frame.
+- **PEAK channel list:** a channel that another program has open (for
+  example a first CANoxide window) is listed as "in use by another
+  program" and not available, and the hint under the channel box says so
+  instead of "no available channel". A channel open in PCAN-View is listed
+  as "open in PCAN-View".
+
 ## 0.7.0 (2026-12-01)
 
 ### New

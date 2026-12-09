@@ -42,7 +42,9 @@ raw-window-handle = "0.6"
 # Also the COM port of the SLCAN adapter (Devices_Communication,
 # Storage_FileSystem, System_IO, Security) and its port list (System_Registry).
 # The update check (Networking_WinHttp, update.rs): one HTTPS GET, no new crate.
-windows-sys = { version = "0.59", features = ["Wdk_System_SystemServices", "Win32_Devices_Communication", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+# One window per data folder (System_Threading, single.rs): the named mutex
+# and the exe name of the process of the first window.
+windows-sys = { version = "0.59", features = ["Wdk_System_SystemServices", "Win32_Devices_Communication", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Linux only: the same eframe with the X11 and Wayland window backends
