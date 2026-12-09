@@ -118,6 +118,13 @@ unpack it, then start `CANoxide` and do steps 3 to 5.
   into their mapped signals.
 - Switch the data view between hex, decimal and string; filter, pause, log
   to a file.
+- **Filter the Messages view** by terms: `=701` for one COB-ID, `700-77F`
+  for a range, other words for a part of the COB-ID, type or node. The **Type** box
+  shows one message type only. A row with no new frame for 5 cycle times
+  is dimmed.
+- **Watch the nodes.** A node whose heartbeat stops is "Lost" in the
+  Network view. A state change, a boot-up, a lost or returned heartbeat
+  gives a warning in the status bar. Nothing is sent.
 - Save as CSV, PEAK `.trc` or Vector `.asc`. Play back a log (CANoxide
   CSV, candump, PEAK `.trc`, Vector `.asc`) as if it were the bus.
 - **Decode your own messages.** Define signals in the bit grid, or import
@@ -131,19 +138,40 @@ unpack it, then start `CANoxide` and do steps 3 to 5.
 - Graph PDO signals, SDO-polled objects or raw frame bits over time.
 - Show them on a **Dashboard** as large values, bars, dials and lamps with
   warning and alarm thresholds.
+- **Events and cursors in the Graph.** Show node state changes, NMT
+  commands, SDO writes and EMCYs as lines in the plot. Place two cursors
+  to read the values at A and B and the time between them. A signal with
+  no new value is dimmed.
 
 ### Talk to a device
 
 - Load its EDS or DCF file, then read and write its objects by SDO
   (expedited, segmented and block transfer) from a tree of the object
-  dictionary. A manual SDO box works without an EDS.
+  dictionary. A manual SDO box works without an EDS. With an EDS it takes
+  the type of the object; Enter reads or writes; **Recent** lists the last
+  writes.
+- **See live values.** The Object dictionary shows the newest value of an
+  object from a PDO, with a "PDO" tag. **Read all objects** reads every
+  readable object once by SDO.
+- **Give values a meaning.** **Scaling and bits...** sets a factor, an
+  offset, a unit and bit names per object, in a notes file beside the EDS.
+  Values then show as `12.029 V` or `0x82 = ready | fault`. The error
+  register 0x1001 shows its bits by name.
 - **Check a device against its EDS.** Read every entry of the EDS from the
   node and list what does not match: missing objects, wrong access, wrong
   size, constant values that differ. Read only; CSV and JUnit XML export.
 - **Control the network.** NMT start / stop / reset, node scan, network
   overview, SYNC, heartbeat set-up, and a transmit list of raw frames
   (manual, periodic or on reception).
+- **Act as a simple master** (each option off by default): send a master
+  heartbeat, send NMT Start to chosen nodes after their boot-up or
+  pre-operational heartbeat (**Auto start**), and start transmit list
+  entries at each Connect (**On connect**). See [Safety](#safety).
 - **Keep a library.** Named devices (node ID plus EDS) and your EDS files.
+- **One window per data folder.** A second start with the same data folder
+  opens no second window (on Windows it brings the open window to the
+  front). A setting or `--new-instance` allows a second window, for a
+  second adapter.
 
 ### Configure and program a device
 
@@ -219,7 +247,8 @@ SLCAN on a serial port are Windows only. Windows has no SocketCAN.
 The PEAK adapter needs the PEAK driver with `PCANBasic.dll` (64 bit),
 loaded at run time from `System32` or from the exe folder. Without it the
 app still works (EDS browser, library, simulator) and the PEAK channel list
-shows "driver not found". Channels: PCAN-USB 1..8.
+shows "driver not found". Channels: PCAN-USB 1..8. A channel that another
+program has open is listed as "in use by another program".
 
 </details>
 
@@ -418,9 +447,9 @@ CANoxide is younger and has had far less use on real networks.
 | Save a trace as PEAK `.trc` or Vector `.asc` | not stated | Yes (`.trc` 1.1, `.asc`) |
 | DBC import (signals of non-CANopen messages) | not stated | Yes (no multiplexed signals) |
 | Check of a PDO configuration before the write | not stated | Yes (length, EDS, COB-ID, transmission type) |
-| PDO decoding from the device's real configuration | Yes | Yes |
+| PDO decoding from the device's real configuration | Yes | Yes (with scaling, units and bit names from a notes file) |
 | PDO configuration window (read, edit, write) | Yes | Yes |
-| Graphical display of process data over time | Yes | Yes |
+| Graphical display of process data over time | Yes | Yes (with event markers and two cursors) |
 | Process data gauges and instrument panels | Yes | Yes (Dashboard: value, bar, dial, lamp) |
 | Network overview (state, identity, last emergency) | Yes | Yes |
 | Emergency history | not stated | Yes (EMCY list with code texts, 0x1003 read and clear) |
@@ -428,9 +457,9 @@ CANoxide is younger and has had far less use on real networks.
 | Store and restore parameters (0x1010, 0x1011) | not stated | Yes |
 | Program download (CiA 302-3) as a guided function | not stated | Yes (tested on the simulator only) |
 | CiA 402 drive panel | not stated | Yes (over SDO; tested on the simulator only) |
-| NMT, node scan, heartbeat set-up | Yes | Yes |
+| NMT, node scan, heartbeat set-up | Yes | Yes, plus a master heartbeat and Auto start (NMT Start after boot-up or a pre-operational heartbeat); both off by default |
 | Bus load display | Yes | Yes |
-| Transmit list (manual, periodic, on reception) | Yes | Yes (no keyboard triggers) |
+| Transmit list (manual, periodic, on reception) | Yes | Yes (start on Connect; no keyboard triggers) |
 | LSS master, including Fastscan | Yes | Yes |
 | DCF save and restore of a node configuration | Yes | Yes, with compare and dry run |
 | Dockable, movable windows | Yes | Yes |
@@ -489,8 +518,23 @@ See [docs/CLI.md](docs/CLI.md) for the safety model and worked examples.
 
 ## Safety
 
-Nothing is sent unless you press a button or give a command. Connect only
-opens the channel. On Linux, Connect can also set the bit rate and the
+By default nothing is sent after Connect unless you press a button or give
+a command. Connect only opens the channel.
+
+Three options send by themselves: **Master heartbeat** and **Auto start**
+(Network view) and **On connect** (Transmit list). They are off by
+default. When you turn one on, it sends after each Connect without a
+click. They never send in listen-only mode or in a log replay, and they
+stop at disconnect. While anything sends by itself, the status bar shows
+an **Auto TX** item. If **Connect automatically on start** is also on, the
+program sends right after it starts.
+
+> [!WARNING]
+> Auto start sends NMT Start to a node that went to Pre-operational. The
+> node may have gone there for a reason (for example a fault). Use Auto
+> start on a bench only.
+
+On Linux, Connect can also set the bit rate and the
 listen-only mode of a SocketCAN interface, after the password dialog
 (see the SocketCAN details above). "Listen only" opens the PCAN channel
 (or the CANfox net, with the silent flag of the Sontheim driver; the
@@ -550,7 +594,9 @@ PDO configurations, `layout.json` (the dock layout), `signals.json` (the
 graph signals), `user_signals.json` (the user signals of the Messages
 view), `txlist.json` (the transmit list) and `dashboard.json` (the
 dashboard widgets; a data folder without it starts with an empty
-dashboard).
+dashboard). The notes of an EDS (scaling, units and bit names) are in
+`<name>.notes.json` beside the EDS in `eds\`. On Linux the file
+`.instance.lock` is the lock file of the one-window check.
 
 - **Portable:** `CANoxide_data\` next to the exe. A data folder of the old
   name (version 0.1) there is renamed to it on the first start.
@@ -648,6 +694,11 @@ CANOXIDE_VCAN=vcan0 cargo test socketcan_vcan_ -- --ignored
   signal reads a single frame, not a reassembled message.
 - Error frame display, application profiles such as CiA 447.
 - Multiplexed signals of a DBC file; scripting inside the tool.
+- A second Y axis in the Graph.
+- The notes (scaling, units, bit names) of an EDS apply only to the live
+  views, not to a decoded log file export.
+- The event list (node states, NMT commands, SDO writes, EMCYs) is not
+  saved.
 - Adapters other than PEAK, the CANfox, Kvaser, SLCAN, SocketCAN and the
   simulator (the `CanAdapter` trait allows more backends later).
 - macOS.

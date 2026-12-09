@@ -271,7 +271,7 @@ impl App {
                     }) {
                         d.listen_only = def.listen_only;
                     }
-                    if row(ui, &search, "Connect automatically on start", "Connects with the defaults above; sends nothing by itself.", d.connect_on_start != def.connect_on_start, |ui| {
+                    if row(ui, &search, "Connect automatically on start", "Connects with the defaults above. Sends only when Master heartbeat, Auto start or On connect is on.", d.connect_on_start != def.connect_on_start, |ui| {
                         ui.checkbox(&mut d.connect_on_start, "");
                     }) {
                         d.connect_on_start = def.connect_on_start;
