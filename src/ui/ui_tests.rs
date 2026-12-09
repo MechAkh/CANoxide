@@ -3384,7 +3384,7 @@ fn s33_app_icon() {
     click(&mut h, "About CANoxide");
     assert!(has_exact(&h, "CANoxide icon"), "About icon\nUI:\n{}", dump(&h));
     assert!(has_exact(&h, &format!("Version {}", crate::VERSION)));
-    assert_eq!(crate::VERSION, "0.7.0");
+    assert_eq!(crate::VERSION, "0.8.0");
 }
 
 // ------------------------------------------------------------ 0.3 replay

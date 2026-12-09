@@ -3,7 +3,12 @@
 The notable changes of each release. The release pages on GitHub have the
 download files and their SHA-256 checksums.
 
-## Unreleased
+## 0.8.0 (2026-12-09)
+
+The new functions of this version are tested with the simulator and with
+automatic tests only, not on hardware. Three of them send frames after
+Connect when you turn them on (master heartbeat, Auto start, "On
+connect"); all three are off by default.
 
 ### New
 

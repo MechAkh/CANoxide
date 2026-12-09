@@ -1,4 +1,4 @@
-THIRD-PARTY NOTICES FOR CANoxide 0.7.0
+THIRD-PARTY NOTICES FOR CANoxide 0.8.0
 ======================================
 
 CANoxide and canoxide-cli contain code from the Rust crates that

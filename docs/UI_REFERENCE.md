@@ -1,7 +1,7 @@
 # CANoxide user interface reference
 
-This page describes the user interface of CANoxide in its current
-development state after 0.7.0. It was the section "User interface" of the
+This page describes the user interface of CANoxide 0.8.0. It was the
+section "User interface" of the
 README.
 
 The window has a menu bar, a connection bar (adapter, channel, bitrate,
